@@ -10,6 +10,8 @@ node bench-pgn-parsers.mjs
 node bench-stockfish-wasm.mjs
 node bench-worker-bundle-and-cpu.mjs
 node bench-verifier-eval.mjs
+node bench-sf19-accuracy-and-asm.mjs
+node bench-motifs-and-personalization.mjs
 ```
 
 ## Summary of Measured Winners
@@ -23,12 +25,18 @@ node bench-verifier-eval.mjs
 
 2. **Client-Side Engine → `stockfish@19.0.2` (`stockfish-19-lite-single.wasm`)** *(GPL-3.0)*
    - **Only `1.76 MiB` raw / `1.05 MiB` brotli** (full SF19 WASM is `94.6 MiB`, exceeding Cloudflare's 25 MiB static asset cap!).
-   - Needs **no `COOP`/`COEP` headers or `SharedArrayBuffer`**, cold init **`331 ms`**.
+   - Needs **no `COOP`/`COEP` headers or `SharedArrayBuffer`**, cold init **`326–364 ms`**.
    - **Two-pass strategy prevents the `43.1 s` tail spike** observed at bare `depth=14, MultiPV=3`:
      - Uncapped `d=12, mpv=1` (8 real game plies): `54 ms` median, `~3.2 s / 60 plies`.
      - Verified capped Pass 1 (`go depth 12 movetime 250`, MultiPV 1, 6 sample plies): **`111 ms` avg, `141 ms` max**.
      - Verified capped Pass 2 (`go depth 14 movetime 1200`, MultiPV 3, 6 sample plies): **`641 ms` avg, `981 ms` max** (critical moments only!).
-     - Cold init: `331–345 ms`. POV mirror symmetry: **`0/20` mismatches**.
+     - POV mirror symmetry: **`0/20` mismatches**.
+   - **Accuracy vs. Lichess Server Stockfish** (58 real move transitions / 60 unique FENs from GM games `L07dBpjM` + `6p6wZYne`, `go depth 12 movetime 250`):
+     - **`0.63%` Win% loss MAE**, **`57/58 (98.3%)` within ±5% Win%**, `17.3 ms` median / `130.8 ms` max per FEN, **`0` errors**.
+     - Bad-move agreement (excluding 10–20% gray band): `tp=1, fp=0, fn=0, tn=57` (*caveat: only 1 blunder >20% occurred in these GM games — re-measure on 1500 Rapid games with real blunders before trusting recall!*).
+   - **Speed vs. legacy `stockfish-19-asm.js` fallback** (`d=10 / 500ms`, 6 FENs):
+     - `lite-single.wasm`: `326 ms` init, **`32 ms/fen` avg**, `0` errors.
+     - `asm.js` fallback: `1,495 ms` init, `396 ms/fen` avg, `0` errors → **WASM is `12.4×` faster search (`4.6×` faster init)**.
    - **Bug caught:** Invalid FEN causes `stockfish-19-lite-single.wasm` to **hard-exit (`exit(1)`)**.
 
 3. **Cloudflare Worker + SPA Stack (TanStack + Hono + Better Auth + D1)**
@@ -41,3 +49,10 @@ node bench-verifier-eval.mjs
    - Iteration 1 (naive SAN regex): 15/16 poisoned caught (93.8%), **4/10 false positives** (bare square names like `f7` matched as pawn moves).
    - Iteration 2 (square-context guard + valid fixture fix): **16/16 poisoned caught (100%), 0/10 false positives (0%), `421 µs` median latency**.
    - *Caveat:* In-sample synthetic fixtures only — real LLM coaching must emit structured JSON move/claim lists and be benchmarked on held-out `ACT-Eval` examples.
+
+5. **`BinProp`-Style Motif Extractor & Personalization Engine** (`bench-motifs-and-personalization.mjs`)
+   - Deterministic `chessops/attacks` + `SquareSet` motif extractor across **312 real game plies** (5 GM games): **`36.56 ms` total (`117.2 µs/position`)**.
+   - Real motifs detected: `inCheck: 14`, `hangingOpp: 59`, `hangingMine: 64`, `bishopPair: 26`, `isolated: 94`, `passed: 15`, `forkLike: 2`.
+   - Full personalization pass (5 games: parse PGN + 4-field legal-EP transposition DAG + `P_reach × ΔWin%` + silent rating-band inference + FSRS-6 live auto-credit + leak buckets): **`28.43 ms` total (`5.69 ms/game` avg vs. `10 ms` Workers Free CPU cap)** → run single-game sync on Worker or batch imports client-side/queued!
+   - Transposition hit (`QGD` via `1.c4 e6 2.Nc3 Nf6 3.d4 d5`): **`true`**. Silent rating median inferred: **`3195`**. FSRS-6 cards auto-updated: **`7`**. Leak buckets (`loss > 10%`): `hangingMine: 1`, `isolatedPawns: 1`, `earlyOpeningLoss: 1`, `middlegameLoss: 1`.
+   - **Bug caught:** Lichess NDJSON `analysis[]` uses **`ev.eval`** (not `ev.cp`) — fixed in both `bench-sf19-accuracy-and-asm.mjs` and `bench-motifs-and-personalization.mjs`.

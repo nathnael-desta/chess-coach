@@ -57,7 +57,8 @@
 | --- | :---: | :---: | :---: | :---: | --- |
 | `lichess.org/api/games/user/DrNykterstein?max=5&evals=true&opening=true&clocks=true&accuracy=true&pgnInJson=true` | **200** | 0.26s | 29.4 KB | n/a | 5/5 GM games had `analysis`, `accuracy`, `opening`, `clocks`, `pgn`. (1500 Rapid players often lack server evals until requested.) |
 | `explorer.lichess.org/lichess?...` (unauth) | **401** | 0.13s | 172 B | — | **Confirmed** March 2026 auth requirement live! |
-| `lichess.org/api/cloud-eval?...&multiPv=3` | **200** | 0.09s | 317 B | **Yes** | Depth 55! Safe as opportunistic browser cache hit (respect 3k/day/IP). |
+| `lichess.org/api/cloud-eval?...&multiPv=3` (single probe) | **200** | 0.09s | 317 B | **Yes** | Depth 55! Safe only as a rare opportunistic cache hit. |
+| `lichess.org/api/cloud-eval` burst (`L07dBpjM`, 15 plies, 150ms spacing) | **429** | — | — | — | **0/15 hits — ALL HTTP 429!** Shared-IP 3,000/24h cap or strict rate limit confirms **do NOT rely on Cloud Eval**. |
 | `www.chessdb.cn/cdb.php?action=queryall...` | **200** | 0.69s | 3.5 KB | **No** | 7× slower, no CORS, engine/master draw rates (`96.4%` draw) — don't mix with human Win%. |
 | `chess-api.com/v1` (POST depth=12) | **000** | **15.0s timeout** | 0 B | — | **Do NOT depend on this** as core infra! |
 | `lichess.org/api/study/by/lichess/export.pgn` | **200** | **>15s timeout** | 895 KB+ | — | Real studies include unicode figurines (`♔e8`, `♗d7`), 4-level RAVs, multiple `{}` comments per move! Export **by `studyId`**, never bulk all studies. |
@@ -66,7 +67,7 @@
 
 ## 3. TanStack on Cloudflare Workers Free: Start vs. Router+Query SPA + Hono
 
-Both are first-class on Cloudflare in late 2026 ([Cloudflare TanStack Start guide](https://developers.cloudflare.com/workers/framework-guides/web-apps/tanstack-start/), updated Nov 5, 2026). Key trade-off for **our** app:
+Both are first-class on Cloudflare in late 2026 ([Cloudflare TanStack Start guide](https://developers.cloudflare.com/workers/framework-guides/web-apps/tanstack-start/), updated Nov 5, 2026). Latest `@tanstack/react-start` on npm is **`1.170.3`** (Dec 23, 2026; requires `vite >= 8.0.0`, bundles `@tanstack/react-start-rsc`, `@tanstack/start-server-core` 532 KB unpacked, `@tanstack/react-start` 106 KB unpacked, `@tanstack/react-start-server` 9 KB unpacked — opt-in RSC, not RSC-by-default). Key trade-off for **our** app:
 
 | Dimension | **TanStack Start** (SSR + Server Functions) | **TanStack Router + Query (Vite SPA) + Hono API Worker** *(Recommended)* |
 | --- | --- | --- |
@@ -82,15 +83,20 @@ Both are first-class on Cloudflare in late 2026 ([Cloudflare TanStack Start guid
 
 ## 4. `blood` by Anomaly (`anomalyco/blood`) — Verified Check
 
-- **What it is:** A brand-new MIT-licensed general-purpose language from **Anomaly** (the OpenCode team), published Dec 22, 2026 (`v0.0.25`, 21k★, self-hosting compiler, native + WebAssembly, zero GC, no lifetime syntax, typed effects `needs`/`provide`, refinement types, shrinking property tests, finite model checking, bundled `skills/blood/SKILL.md`).
-- **Official warning straight from Anomaly's README:** *"Blood is early pre-alpha and will change a lot, with no backward compatibility before 1.0. The ownership checker has known gaps. The cryptography and TLS are unaudited. Do not use them in production."* (Outside PRs closed; no Cloudflare/Better Auth/chess ecosystem.)
-- **Verdict for Chess Coach:** **Do NOT build our app in Blood today.** Keep an eye on it for future *freestanding tiny WASM kernels* (its benchmarks show 25–27% smaller gzipped WASM than stock Rust) or side CLI experiments. Meanwhile, steal Blood's best **ideas** into TypeScript right now: explicit DI boundaries (`needs`/`provide` style), discriminated/branded types (`pstack`'s `typescript-best-practices`), and property-based testing (`fast-check` for POV symmetry & legal-EP FEN!).
+- **What it is:** A brand-new MIT-licensed general-purpose language from **Anomaly** (the OpenCode team), published Dec 22, 2026 (`v0.0.25` README / `v0.0.26` skill snapshot, 21k★, self-hosting compiler, native + WebAssembly, zero GC, no lifetime syntax, typed effects `needs`/`provide`, refinement types, shrinking property tests, finite model checking, bundled `skills/blood/SKILL.md`, custom zero-import WASM UI adapter `pkg/ui/web/`).
+- **WASM bench check:** `bench/wasm/README.md` runs 6 freestanding workloads against Rust (`-C opt-level=3 -C lto=fat +simd128`), though current repo notes *"Speed numbers are left out until they are measured again."*
+- **Official warning straight from Anomaly's README & `SKILL.md`:** *"Pre-alpha: No back-compat before 1.0. `std.crypto`, `std.hash` BLAKE3, and crypto/TLS packages are unaudited; **not for production**."* Ownership checker has known gaps; outside PRs closed; no Cloudflare/Better Auth/chess ecosystem.
+- **Verdict for Chess Coach:** **Do NOT build our app in Blood today.** Keep an eye on it for future *freestanding tiny WASM kernels* or side CLI experiments. Meanwhile, steal Blood's best **ideas** into TypeScript right now: explicit DI boundaries (`needs`/`provide` style), discriminated/branded types (`pstack`'s `typescript-best-practices`), and property-based testing (`fast-check` for POV symmetry & legal-EP FEN!).
 
 ---
 
 ## 5. `pstack` Deep Inspection (Stacks, Flows & Antigravity Fit)
 
 - **Stack orientation:** Scanned all markdown files in `backnotprop/pstack` — it is **framework-agnostic** (mentions `worktree` in 26 files, `perf` in 14, `TypeScript` in 8, `Lean 4` in 6, `CDP`/`Playwright` in 5/3, `SQLite` in 3). It doesn't care if you pick TanStack, Hono, or Cloudflare.
+- **Official Antigravity support (`docs/harness/antigravity.md`):**
+  - **Plugin install (recommended to avoid `/swarm` clash):** `agy plugin install https://github.com/backnotprop/pstack` → exposes `/pstack:<name>` skills + `comment-sicko` agent.
+  - **Standalone install:** `npx skills add backnotprop/pstack` into `.agents/skills/` or `~/.gemini/config/skills/` (`/<name>`).
+  - Maps Cursor primitives cleanly to Antigravity: `Task` → `invoke_subagent` (4 tiers: `inherit`/`flash_lite`/`flash`/`pro`, **no cross-vendor slug pinning**), `AskQuestion` → `ask_question`, todolist → `update_steps`, `control-ui` → `browser` subagent, `create-skill` → `agy-customizations`.
 - **Core workflow model:**
   1. Give `/poteto-mode` **goal + pass/fail check + proof wanted + constraints** (not a list of skill names).
   2. It selects from **22 playbooks** (`feature`, `bug fix`, `prototype`, `perf`, `hillclimb`, `eval`, `autonomous run`, etc.) and cites leaf **principles** (`foundational-thinking`, `laziness-protocol`, `attack-the-premise`, `prove-it-works`, `type-system-discipline`, `boundary-discipline`, `make-operations-idempotent`, etc.).
