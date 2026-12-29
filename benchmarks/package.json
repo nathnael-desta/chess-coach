@@ -1,0 +1,22 @@
+{
+  "name": "chess-coach-benchmarks",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@mliebelt/pgn-parser": "^1.6.0",
+    "@tanstack/react-query": "^5.109.0",
+    "@tanstack/react-router": "^1.172.1",
+    "better-auth": "^1.7.32",
+    "chess.js": "^1.4.0",
+    "chessops": "^0.15.2",
+    "cm-pgn": "^5.0.1",
+    "drizzle-orm": "^0.45.4",
+    "esbuild": "^0.28.2",
+    "hono": "^5.0.6",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "stockfish": "^19.0.2",
+    "ts-fsrs": "^5.4.2",
+    "zod": "^4.6.7"
+  }
+}
