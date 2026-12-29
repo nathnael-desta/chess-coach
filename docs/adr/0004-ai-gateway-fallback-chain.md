@@ -1,13 +1,18 @@
-# Route LLM narration through Cloudflare AI Gateway with deterministic fallback
+# Default to Cloudflare Workers AI Neurons with optional BYO Google AI Studio key
 
-To stay on free tiers without losing reliability when hitting rate limits, we decided to route all **Coaching Note** generation through Cloudflare AI Gateway with a three-step chain: Google AI Studio (Flash / Flash-Lite free tier) primary → Cloudflare Workers AI (10,000 free Neurons/day) fallback → deterministic **Evidence Packet** template fallback.
+To keep coaching free and respect **Player** privacy by default, we route all **Coaching Note** generation through Cloudflare AI Gateway with this chain:
+
+1. **Optional BYO key (owner or opt-in Player):** Google AI Studio (Flash / Flash-Lite) via Cloudflare AI Gateway.
+2. **Default (no external key set):** Cloudflare Workers AI (10,000 free Neurons/day).
+3. **Always-available floor:** Deterministic **Evidence Packet** template (zero LLM).
 
 ## Considered Options
 
-- Direct Google AI Studio calls only — rejected because free-tier RPM caps (5–15 RPM) and outages would break coaching, and direct calls lose Gateway caching/observability.
-- Workers AI only — rejected as primary because 10k Neurons/day limits headroom once multiple **Players** join.
+- Google AI Studio free tier as the default for all **Players** — rejected because free-tier prompts/games may be used to improve Google's products, and 5–15 RPM caps throttle shared usage.
+- Workers AI only with no BYO slot — rejected because the owner and power users want higher quality/headroom with their own Google AI Studio key.
 
 ## Consequences
 
-- Google AI Studio's free tier allows prompt content to be used to improve Google's products; never include secrets, tokens, or personal profile data in prompts (switch primary to paid/no-training tier before handling sensitive private data).
-- AI Gateway logs and caching give immediate visibility into token/Neuron usage and help keep repeated queries free.
+- Default **Players** never send game data to Google AI Studio's free tier unless they explicitly opt in with their own key.
+- AI Gateway caching and logs track Neuron/token usage and prevent duplicate narration calls.
+- Every LLM failure, quota cap, or failed **Faithfulness Check** degrades cleanly to the deterministic template.

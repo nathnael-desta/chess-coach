@@ -13,11 +13,11 @@ A completed chess game played by the **Player**, identified by its source record
 _Avoid_: Match, party, replay
 
 **Repertoire**:
-The **Player**'s curated set of target opening positions, preferred moves, continuations, and human annotations.
-_Avoid_: Opening book, course, database
+The **Player**'s curated set of target opening positions, preferred moves, continuations, ideas, tricks, traps, plans, arrows, and human annotations imported from selected Lichess Studies or PGN courses.
+_Avoid_: Opening book, database
 
 **Position Key**:
-The transposition-independent identity of a chess position (piece placement, side to move, castling rights, and en passant square, ignoring move clocks).
+The transposition-independent identity of a chess position (piece placement, side to move, castling rights, and legal en passant square only — ignoring halfmove/fullmove clocks and pseudo-legal en passant squares).
 _Avoid_: Move order, FEN string, line ID
 
 **Deviation**:
@@ -33,7 +33,7 @@ A **Deviation** played by the opponent when the **Player** was still in the **Re
 _Avoid_: Surprise move, trap
 
 **Evidence Packet**:
-The deterministic, engine- and database-backed factual record for a **Game** or position (matched **Repertoire** notes, **Deviation**, engine evaluations, human move frequencies, and verified board facts) produced without any language model.
+The deterministic, engine- and database-backed factual record for a **Game** or position (matched **Repertoire** Study notes, ideas, traps, and plans verbatim; **Deviation**; multi-ply engine PV lines and Win% deltas; human move frequencies; and verified executable motif facts) produced without any language model.
 _Avoid_: Context, prompt dump, raw JSON
 
 **Coaching Note**:
@@ -41,7 +41,7 @@ A concise, human-readable explanation, plan, or actionable tip grounded exclusiv
 _Avoid_: AI review, commentary, LLM output
 
 **Faithfulness Check**:
-The deterministic verification step that checks a **Coaching Note** against its **Evidence Packet** for legal moves, accurate board facts, consistent evaluation verdicts, and exact cited statistics before the note is shown.
+The deterministic verification step that checks a **Coaching Note** against its **Evidence Packet** for legal moves, accurate board facts, consistent evaluation verdicts, exact cited statistics, and claimed deep-calculation tactics/threats (catching both wrong moves and blind spots hidden several moves deep) before the note is shown.
 _Avoid_: Guardrail prompt, LLM judge, sanity check
 
 **Leak**:
