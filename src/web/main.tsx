@@ -202,9 +202,7 @@ function AppLayout() {
                 Sign out
               </button>
             </>
-          ) : (
-            <span className="tag">Signed out</span>
-          )}
+          ) : null}
         </div>
       </header>
 
@@ -568,18 +566,18 @@ function GamesPage() {
 
           {selectedIds.length > 0 && (
             <div className="selection-bar">
-              <span style={{ fontWeight: 500 }}>
-                {selectedIds.length} game{selectedIds.length === 1 ? "" : "s"} selected
+              <span style={{ fontWeight: 500, fontSize: "0.9rem", whiteSpace: "nowrap" }}>
+                {selectedIds.length} selected
               </span>
-              <div className="row">
+              <div className="row" style={{ flexWrap: "nowrap", gap: 6 }}>
                 <button className="ghost sm" onClick={() => setSelectedIds([])}>Cancel</button>
                 <button
+                  className="sm"
+                  style={{ minHeight: 38 }}
                   onClick={() => importSelected.mutate(selectedIds)}
                   disabled={importSelected.isPending}
                 >
-                  {importSelected.isPending
-                    ? "Importing…"
-                    : `Import ${selectedIds.length} game${selectedIds.length === 1 ? "" : "s"}`}
+                  {importSelected.isPending ? "Importing…" : `Import ${selectedIds.length}`}
                 </button>
               </div>
             </div>
@@ -610,16 +608,16 @@ function GamesPage() {
                 <span
                   className={`tag ${
                     g.deviation.kind === "player"
-                      ? "bad"
+                      ? "warn"
                       : g.deviation.kind === "opponent"
-                        ? "warn"
+                        ? ""
                         : "good"
                   }`}
                 >
                   {g.deviation.kind === "player"
-                    ? `Left book on move ${Math.ceil(g.deviation.ply / 2)}`
+                    ? `Off-book, move ${Math.ceil(g.deviation.ply / 2)}`
                     : g.deviation.kind === "opponent"
-                      ? `Opponent left book on move ${Math.ceil(g.deviation.ply / 2)}`
+                      ? `New reply, move ${Math.ceil(g.deviation.ply / 2)}`
                       : "Matched study"}
                 </span>
               </Link>
@@ -1233,8 +1231,8 @@ function GameReviewPage() {
           {game.deviation.kind !== "none" && (
             <section className="sheet-note">
               <div className="between" style={{ marginBottom: 8 }}>
-                <h3>{game.deviation.kind === "player" ? "You left your Study" : "Opponent left your Study"}</h3>
-                <span className={`tag ${game.deviation.kind === "player" ? "bad" : "warn"} tabular`}>
+                <h3>{game.deviation.kind === "player" ? "Outside your Study" : "New opponent move"}</h3>
+                <span className={`tag ${game.deviation.kind === "player" ? "warn" : ""} tabular`}>
                   Move {Math.ceil(game.deviation.ply / 2)}
                 </span>
               </div>
@@ -1264,7 +1262,7 @@ function GameReviewPage() {
             <div className="row">
               <input
                 aria-label="Ask the grounded coach"
-                placeholder="Ask why your Study prefers this move"
+                placeholder="Ask about this position"
                 value={question}
                 onChange={(e) => setQuestion(e.target.value)}
                 style={{ flex: 1, minWidth: 180 }}
@@ -1402,11 +1400,11 @@ function LeaksPage() {
 
       <section className="ledger-section">
         <div className="ledger-head">
-          <h3>Recurring mistakes</h3>
+          <h3>Areas to practice</h3>
           <span className="tag good tabular">{leaksQ.data?.fsrsCardsTracked ?? 0} scheduled</span>
         </div>
         {entries.length === 0 ? (
-          <p className="muted" style={{ marginTop: 12 }}>Import games from the Games tab to measure recurring mistakes.</p>
+          <p className="muted" style={{ marginTop: 12 }}>Import a few games to see where to focus next.</p>
         ) : (
           entries.map(([key, count]) => (
             <div key={key} className="leak-bar-row">
@@ -1423,7 +1421,7 @@ function LeaksPage() {
       {(leaksQ.data?.topGames.length ?? 0) > 0 && (
         <section className="ledger-section">
           <div className="ledger-head">
-            <h3>Review queue</h3>
+            <h3>Worth revisiting</h3>
           </div>
           <div className="ledger-list">
             {leaksQ.data?.topGames.slice(0, 5).map((g) => (
@@ -1431,7 +1429,7 @@ function LeaksPage() {
                 <span style={{ fontWeight: 500, minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
                   {g.openingName ?? g.gameId}
                 </span>
-                <span className="tag warn tabular">Priority {g.priorityScore.toFixed(2)}</span>
+                <span className="tag cobalt">Review</span>
               </Link>
             ))}
           </div>
@@ -1450,7 +1448,7 @@ function LeaksPage() {
           <input
             type="password"
             aria-label="Optional Google AI Studio key"
-            placeholder="Google AI Studio key (kept only in this tab)"
+            placeholder="Google AI Studio key"
             value={byoKey}
             onChange={(e) => {
               setByoKey(e.target.value);
