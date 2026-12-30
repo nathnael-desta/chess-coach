@@ -282,12 +282,15 @@ export function buildGroundedPrompt(packet: EvidencePacket, question: string | n
 }
 
 function makeFallbackMoment(m: KeyMoment, reasons?: readonly string[]): FinalDigestMoment {
+  const isOppDev = m.facts.some((f) => f.code === "OPP_DEV");
   return {
     id: m.id,
     ply: m.ply,
     headline:
       m.judgment === "Study"
-        ? `Outside your Study at move ${m.moveNumber}`
+        ? isOppDev
+          ? `New opponent move at move ${m.moveNumber}`
+          : `Outside your Study at move ${m.moveNumber}`
         : `${m.judgment} at move ${m.moveNumber} (${m.playedSan})`,
     why: m.deterministicFallback,
     plan: m.bestSan ? `Focus on ${m.bestSan} next time.` : "Keep checking threats before moving.",
