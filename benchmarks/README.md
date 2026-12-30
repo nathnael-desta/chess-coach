@@ -63,3 +63,12 @@ node bench-motifs-and-personalization.mjs
    - **Node 22 V8 JS (in-process):** **`58.85 ms` median** (`[53.92, 80.20]`) → **`blood` was `1.59×` faster** on 5 alternating runs.
    - *Caveats:* `wasm32-unknown-unknown` WASM comparison skipped because `wasm-ld` is not installed on this VM; pre-alpha language stays outside production bundle (see ADR 0006).
 
+7. **3-Way WASM Arena: `blood v0.0.27` vs `Rust` vs `chessops` JS** (`benchmarks/chess-kernel-arena/run-arena.mjs`)
+   - Task: Full FEN validation (`<=32` pcs, 1 king each) + 64-bit bitboard motif extraction across **312 real Lichess game plies**, `7` alternating runs × `20` rounds (`6,240` calls/run). **Parity: `0` mismatches on all 312 positions** (checksum `0x11e63071fe6dc3a`, `0` errors).
+   - **`chessops` JS (production baseline):** `150.58 ms` med (`[144.83, 174.27]`), `24.13 µs/pos`, **`6.9` games / 10 ms** (`1.00×`).
+   - **`blood v0.0.27` (`--opt z`):** `7,071 B` raw (`3,191 B` br), `92.91 ms` (`[89.42, 98.23]`), `14.89 µs/pos`, **`11.2` games / 10 ms** (`1.62×` vs JS).
+   - **`blood v0.0.27` (`--opt 3 --lto full`):** `13,338 B` raw (`4,234 B` br), `0.96 ms` init, **`63.49 ms`** (`[60.72, 65.26]`), `10.17 µs/pos`, **`16.4` games / 10 ms** (`2.37×` vs JS).
+   - **`Rust` (`opt-level=3 + lto=fat + simd128`):** **`6,030 B` raw (`2,210 B` br)**, `0.59 ms` init, **`57.62 ms`** (`[55.68, 58.98]`), `9.23 µs/pos`, **`18.0` games / 10 ms** (`2.61×` vs JS).
+   - *Next bold experiment:* Replace per-target `count_attackers_on` scan with a single-pass attack-map bitboard to target another `5×–10×` speedup; re-benchmark on each `blood` release (ADR 0006).
+
+

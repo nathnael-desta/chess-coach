@@ -9,3 +9,4 @@ public/engine/
 tmp/
 .local-dev*
 *.sqlite
+target/
