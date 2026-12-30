@@ -1,0 +1,8 @@
+Package {
+    name: "chess_kernel_v3"
+    version: "0.1.0"
+    entry: "chess_kernel_v3.main"
+    ffi: Ffi {
+        symbols: ["analyze_fen_motifs"]
+    }
+}
