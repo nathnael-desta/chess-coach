@@ -54,7 +54,20 @@ CREATE TABLE IF NOT EXISTS games (
   opening_name TEXT,
   accuracy REAL,
   deviation_json TEXT NOT NULL,
+  meta_json TEXT,
   UNIQUE(player_id, lichess_game_id)
+);
+
+CREATE TABLE IF NOT EXISTS game_digests (
+  player_id TEXT NOT NULL REFERENCES players(id) ON DELETE CASCADE,
+  lichess_game_id TEXT NOT NULL,
+  cache_key TEXT NOT NULL,
+  digest_json TEXT NOT NULL,
+  model TEXT NOT NULL,
+  source TEXT NOT NULL,
+  neurons_est REAL NOT NULL DEFAULT 0,
+  created_at INTEGER NOT NULL,
+  PRIMARY KEY (player_id, lichess_game_id, cache_key)
 );
 
 CREATE TABLE IF NOT EXISTS evidence_packets (
@@ -108,6 +121,11 @@ CREATE TABLE IF NOT EXISTS writeback_slots (
   updated_at INTEGER NOT NULL,
   PRIMARY KEY (player_id, study_id)
 );
+
+CREATE INDEX IF NOT EXISTS idx_games_player_played ON games(player_id, played_at DESC);
+CREATE INDEX IF NOT EXISTS idx_notes_player_game ON coaching_notes(player_id, lichess_game_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_digests_player_game ON game_digests(player_id, lichess_game_id);
+CREATE INDEX IF NOT EXISTS idx_leaks_player_prio ON leak_summaries(player_id, priority_score DESC);
 `;
 
 export function wrapD1(db: NonNullable<WorkerBindings["DB"]>): SqlStore {
@@ -133,6 +151,10 @@ export async function ensureSchema(store: SqlStore): Promise<void> {
     .filter((s) => s.length > 0);
   for (const stmt of statements) {
     await store.run(stmt);
+  }
+  const cols = await store.all<{ name: string }>(`PRAGMA table_info(games)`);
+  if (!cols.results.some((c) => c.name === "meta_json")) {
+    await store.run(`ALTER TABLE games ADD COLUMN meta_json TEXT`);
   }
 }
 

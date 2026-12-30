@@ -1,11 +1,13 @@
 import { validateFen } from "../../domain/chess-boundary.js";
 import type { EngineAnalysis, EngineLine, EngineScore, SanMove } from "../../domain/types.js";
+import { uciToSan } from "../../domain/lila-scoring.js";
 
 interface RawUciLine {
   readonly multipv: number;
   readonly depth: number;
   readonly pvUci: string[];
   readonly score: EngineScore;
+  readonly wdl?: readonly [number, number, number];
 }
 
 function parseUciInfoLine(line: string, turn: "white" | "black"): RawUciLine | null {
@@ -14,6 +16,7 @@ function parseUciInfoLine(line: string, turn: "white" | "black"): RawUciLine | n
   const mpvMatch = line.match(/\bmultipv (\d+)/);
   const cpMatch = line.match(/\bscore cp (-?\d+)/);
   const mateMatch = line.match(/\bscore mate (-?\d+)/);
+  const wdlMatch = line.match(/\bwdl (\d+) (\d+) (\d+)/);
   const pvMatch = line.match(/\bpv ([a-h1-8qrbn ]+)/);
   if (!depthMatch || !pvMatch) return null;
 
@@ -37,12 +40,15 @@ function parseUciInfoLine(line: string, turn: "white" | "black"): RawUciLine | n
     };
   }
   if (!score) return null;
-  return { multipv, depth, pvUci, score };
+  const wdl = wdlMatch
+    ? ([Number(wdlMatch[1]), Number(wdlMatch[2]), Number(wdlMatch[3])] as const)
+    : undefined;
+  return { multipv, depth, pvUci, score, wdl };
 }
 
 /**
  * Runs capped single-threaded Stockfish 19 Lite WASM inside a dedicated Web Worker.
- * Validates FEN first because invalid FENs make stockfish-19-lite-single.wasm exit(1).
+ * Uses `go nodes <N>` + hard JS `stop` watchdog to prevent the stockfish.js#124 bare `go depth 16` hang.
  */
 export function runStockfishInBrowser(args: {
   readonly fen: string;
@@ -55,25 +61,45 @@ export function runStockfishInBrowser(args: {
   }
 
   const turn = validated.split(" ")[1] === "b" ? "black" : "white";
-  const depthCap = args.pass === 1 ? 12 : 14;
-  const movetime = args.pass === 1 ? 250 : 1200;
+  const nodeBudget = args.pass === 1 ? 60_000 : 350_000;
+  const softStopMs = args.pass === 1 ? 1_200 : 3_200;
+  const hardKillMs = softStopMs + 4_000;
   const multipvCount = args.pass === 1 ? 1 : 3;
 
   return new Promise((resolve, reject) => {
     let worker: Worker | null = null;
     const latest = new Map<number, RawUciLine>();
     let finished = false;
-    const timeoutId = window.setTimeout(() => {
+    let stopSent = false;
+
+    const sendStop = () => {
+      if (finished || stopSent) return;
+      stopSent = true;
+      worker?.postMessage("stop");
+    };
+
+    const softTimer = window.setTimeout(sendStop, softStopMs);
+    const hardTimer = window.setTimeout(() => {
       if (finished) return;
-      finished = true;
-      worker?.terminate();
-      reject(new Error("Stockfish analysis timed out."));
-    }, movetime + 8000);
+      if (latest.size > 0) finish();
+      else finish(new Error("Stockfish analysis timed out."));
+    }, hardKillMs);
+
+    const onVisChange = () => {
+      if (document.hidden) sendStop();
+    };
+    if (typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", onVisChange);
+    }
 
     const finish = (err?: Error) => {
       if (finished) return;
       finished = true;
-      window.clearTimeout(timeoutId);
+      window.clearTimeout(softTimer);
+      window.clearTimeout(hardTimer);
+      if (typeof document !== "undefined") {
+        document.removeEventListener("visibilitychange", onVisChange);
+      }
       worker?.terminate();
       if (err) {
         reject(err);
@@ -81,11 +107,17 @@ export function runStockfishInBrowser(args: {
       }
       const lines: EngineLine[] = [...latest.entries()]
         .sort(([a], [b]) => a - b)
-        .map(([idx, info]) => ({
-          id: `pv${idx}`,
-          pvSan: info.pvUci as SanMove[],
-          score: info.score,
-        }));
+        .map(([idx, info]) => {
+          const firstSan = uciToSan(validated, info.pvUci[0]);
+          const pvSan = firstSan
+            ? ([firstSan, ...info.pvUci.slice(1, 6)] as SanMove[])
+            : (info.pvUci.slice(0, 6) as SanMove[]);
+          return {
+            id: `pv${idx}`,
+            pvSan,
+            score: info.score,
+          };
+        });
       resolve({
         pass: args.pass,
         depth: Math.max(0, ...[...latest.values()].map((l) => l.depth)),
@@ -100,11 +132,13 @@ export function runStockfishInBrowser(args: {
       worker.onmessage = (ev) => {
         const line = String(ev.data ?? "");
         if (line === "uciok") {
+          worker?.postMessage(`setoption name Hash value 16`);
           worker?.postMessage(`setoption name MultiPV value ${multipvCount}`);
+          worker?.postMessage(`setoption name UCI_ShowWDL value true`);
           worker?.postMessage("isready");
         } else if (line === "readyok") {
           worker?.postMessage(`position fen ${validated}`);
-          worker?.postMessage(`go depth ${depthCap} movetime ${movetime}`);
+          worker?.postMessage(`go nodes ${nodeBudget}`);
         } else if (line.startsWith("info ")) {
           const parsed = parseUciInfoLine(line, turn);
           if (parsed) {

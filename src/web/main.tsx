@@ -112,6 +112,48 @@ function formatPerfName(perf: string): string {
   return PERF_LABELS[perf] ?? (perf ? perf[0]!.toUpperCase() + perf.slice(1) : perf);
 }
 
+const BYO_KEY_STORAGE = "chess_coach_byo_google_key";
+const BYO_MODEL_STORAGE = "chess_coach_byo_google_model";
+const BYO_PERSIST_STORAGE = "chess_coach_byo_persist";
+
+const BYO_MODELS_UI = [
+  { id: "gemini-3.5-flash-lite", label: "Gemini 3.5 Flash Lite · 500/day (fastest & reliable)" },
+  { id: "gemma-4-31b-it", label: "Gemma 4 31B · 14.4K/day (can hit 503 spikes)" },
+  { id: "gemma-4-26b-a4b-it", label: "Gemma 4 26B MoE · 14.4K/day (can hit 503 spikes)" },
+  { id: "gemini-4-hydrogen", label: "Gemini 4 Hydrogen · 20/day (deep dive)" },
+] as const;
+
+function readByoPrefs(): { key: string; model: string; remember: boolean } {
+  if (typeof window === "undefined") return { key: "", model: "gemini-3.5-flash-lite", remember: false };
+  const remember = window.localStorage.getItem(BYO_PERSIST_STORAGE) === "1";
+  const key = (remember ? window.localStorage.getItem(BYO_KEY_STORAGE) : window.sessionStorage.getItem(BYO_KEY_STORAGE)) ?? "";
+  const model = window.localStorage.getItem(BYO_MODEL_STORAGE) ?? "gemini-3.5-flash-lite";
+  return { key, model, remember };
+}
+
+function saveByoPrefs(key: string, model: string, remember: boolean): void {
+  const clean = key.trim();
+  window.localStorage.setItem(BYO_MODEL_STORAGE, model);
+  window.localStorage.setItem(BYO_PERSIST_STORAGE, remember ? "1" : "0");
+  window.sessionStorage.removeItem(BYO_KEY_STORAGE);
+  window.localStorage.removeItem(BYO_KEY_STORAGE);
+  if (!clean) return;
+  if (remember) window.localStorage.setItem(BYO_KEY_STORAGE, clean);
+  else window.sessionStorage.setItem(BYO_KEY_STORAGE, clean);
+}
+
+function whiteWinPctFromCpLocal(whiteCp: number): number {
+  const c = Math.max(-1000, Math.min(1000, whiteCp));
+  return 50 + 50 * (2 / (1 + Math.exp(-0.00368208 * c)) - 1);
+}
+
+function formatWhiteEval(score: { kind: "cp"; whiteCp: number } | { kind: "mate"; mateIn: number; whiteSign: 1 | -1 } | null): string {
+  if (!score) return "—";
+  if (score.kind === "mate") return score.whiteSign > 0 ? `#${score.mateIn}` : `-#${score.mateIn}`;
+  const v = (score.whiteCp / 100).toFixed(1);
+  return score.whiteCp >= 0 ? `+${v}` : v;
+}
+
 function useSession() {
   return useQuery({
     queryKey: ["session"],
@@ -1050,13 +1092,60 @@ function RepertoirePage() {
   );
 }
 
+type GameDetailScoreSide = {
+  accuracy: number | null;
+  acpl: number | null;
+  inaccuracy: number;
+  mistake: number;
+  blunder: number;
+  phases?: { opening?: number; middlegame?: number; endgame?: number };
+  source: "lichess" | "computed" | "none";
+};
+
+type GameDetailMoment = {
+  id: string;
+  ply: number;
+  moveNumber: number;
+  mover: "white" | "black";
+  playedSan: string;
+  bestSan: string | null;
+  judgment: "Inaccuracy" | "Mistake" | "Blunder" | "Study" | "Good";
+  winPctLoss: number;
+  witnessPv: string[];
+  studyChapter: string | null;
+  studyExpected: string | null;
+  studyNote: string | null;
+  deterministicFallback: string;
+};
+
+type GameDigestRes = {
+  summary: string;
+  takeaway: string;
+  model: string;
+  source: string;
+  fallbackReason?: string;
+  moments: {
+    id: string;
+    ply: number;
+    headline: string;
+    why: string;
+    plan: string;
+    status: "verified" | "repaired" | "fallback";
+  }[];
+};
+
 function GameReviewPage() {
   const { gameId } = useParams({ from: "/games/$gameId" });
   const session = useSession();
   const qc = useQueryClient();
   const [plyIdx, setPlyIdx] = useState<number | null>(null);
+  const [hideHints, setHideHints] = useState(false);
+  const [revealedPlys, setRevealedPlys] = useState<number[]>([]);
   const [engineProgress, setEngineProgress] = useState<string | null>(null);
   const [engineError, setEngineError] = useState<string | null>(null);
+  const [autoRanEngine, setAutoRanEngine] = useState(false);
+  const [autoDigestTriggered, setAutoDigestTriggered] = useState(false);
+  const [liveDigest, setLiveDigest] = useState<GameDigestRes | null>(null);
   const [question, setQuestion] = useState("");
   const [targetStudyId, setTargetStudyId] = useState("");
   const [writebackPreview, setWritebackPreview] = useState<{ pgn: string; readOnlyCopyOnly: boolean } | null>(null);
@@ -1082,6 +1171,7 @@ function GameReviewPage() {
           id: string;
           playerColor: "white" | "black";
           openingName: string | null;
+          hasLichessAnalysis: boolean;
           deviation:
             | { kind: "none"; lastMatchedPly: number }
             | {
@@ -1090,8 +1180,25 @@ function GameReviewPage() {
                 playedSan: string;
                 expected: { expectedSan: string; chapterName: string; notesVerbatim: string[]; shapes: string[] };
               };
-          plies: { ply: number; fenBefore: string; fenAfter: string; san: string; winPctLoss: number }[];
+          plies: {
+            ply: number;
+            fenBefore: string;
+            fenAfter: string;
+            san: string;
+            mover: "white" | "black";
+            winPctLoss: number;
+            evalBefore: { kind: "cp"; whiteCp: number } | { kind: "mate"; mateIn: number; whiteSign: 1 | -1 } | null;
+            evalAfter: { kind: "cp"; whiteCp: number } | { kind: "mate"; mateIn: number; whiteSign: 1 | -1 } | null;
+            bestUci: string | null;
+            bestSan: string | null;
+            variation: string[];
+            judgment: "Inaccuracy" | "Mistake" | "Blunder" | null;
+            clockSec: number | null;
+          }[];
         };
+        scoreSummary: { white: GameDetailScoreSide; black: GameDetailScoreSide };
+        keyMoments: GameDetailMoment[];
+        cachedDigest: GameDigestRes | null;
         deterministicNote: string | null;
         coachingNotes: {
           id: string;
@@ -1101,11 +1208,43 @@ function GameReviewPage() {
       }>(`/api/games/${gameId}`),
   });
 
+  const digestMut = useMutation({
+    mutationFn: () => {
+      const prefs = readByoPrefs();
+      return apiJson<{ cacheHit: boolean; digest: GameDigestRes }>(`/api/games/${gameId}/digest`, {
+        method: "POST",
+        body: JSON.stringify({
+          byoGoogleApiKey: prefs.key || null,
+          byoModel: prefs.model || null,
+        }),
+      });
+    },
+    onSuccess: (res) => setLiveDigest(res.digest),
+  });
+
   useEffect(() => {
-    if (!gameQ.data || plyIdx !== null) return;
-    const d = gameQ.data.game.deviation;
-    setPlyIdx(d.kind === "none" ? 0 : Math.max(0, d.ply - 1));
-  }, [gameQ.data, plyIdx]);
+    setAutoDigestTriggered(false);
+    setAutoRanEngine(false);
+    setLiveDigest(null);
+    setPlyIdx(null);
+    setRevealedPlys([]);
+  }, [gameId]);
+
+  useEffect(() => {
+    if (!gameQ.data) return;
+    if (plyIdx === null) {
+      const firstMoment = gameQ.data.keyMoments[0];
+      const d = gameQ.data.game.deviation;
+      if (firstMoment) setPlyIdx(Math.max(0, firstMoment.ply - 1));
+      else setPlyIdx(d.kind === "none" ? 0 : Math.max(0, d.ply - 1));
+    }
+    if (gameQ.data.cachedDigest) {
+      setLiveDigest(gameQ.data.cachedDigest);
+    } else if (!autoDigestTriggered && !digestMut.isPending) {
+      setAutoDigestTriggered(true);
+      digestMut.mutate();
+    }
+  }, [gameQ.data, plyIdx, autoDigestTriggered]);
 
   const activePly = useMemo(() => {
     const plies = gameQ.data?.game.plies ?? [];
@@ -1114,15 +1253,51 @@ function GameReviewPage() {
     return plies[i] ?? null;
   }, [gameQ.data, plyIdx]);
 
+  const runBrowserEngine = async (targetFen?: string, silent?: boolean) => {
+    const fenToRun = targetFen ?? activePly?.fenBefore;
+    if (!fenToRun) return;
+    setEngineError(null);
+    if (!silent) setEngineProgress("Analyzing position…");
+    else setEngineProgress("Checking locally (SF19)…");
+    try {
+      const analysis = await runStockfishInBrowser({
+        fen: fenToRun,
+        pass: 1,
+        onProgress: (txt) => setEngineProgress(txt),
+      });
+      await apiJson(`/api/games/${gameId}/evidence`, {
+        method: "POST",
+        body: JSON.stringify({ ...analysis, fen: fenToRun }),
+      });
+      setEngineProgress(`Local depth ${analysis.depth} ready`);
+      qc.invalidateQueries({ queryKey: ["game", gameId] });
+    } catch (err) {
+      setEngineError(err instanceof Error ? err.message : "Engine error");
+      setEngineProgress(null);
+    }
+  };
+
+  // Zero-click background SF19 check on unanalyzed games
+  useEffect(() => {
+    if (!gameQ.data || autoRanEngine || gameQ.data.game.hasLichessAnalysis) return;
+    const firstFen = gameQ.data.keyMoments[0]
+      ? gameQ.data.game.plies[Math.max(0, gameQ.data.keyMoments[0].ply - 1)]?.fenBefore
+      : gameQ.data.game.plies[0]?.fenBefore;
+    if (!firstFen) return;
+    setAutoRanEngine(true);
+    void runBrowserEngine(firstFen, true);
+  }, [gameQ.data, autoRanEngine]);
+
   const askCoach = useMutation({
     mutationFn: () => {
-      const byoKey = window.sessionStorage.getItem("chess_coach_byo_google_key") || null;
+      const prefs = readByoPrefs();
       return apiJson("/api/coach", {
         method: "POST",
         body: JSON.stringify({
           gameId,
           question: question.trim() || null,
-          byoGoogleApiKey: byoKey,
+          byoGoogleApiKey: prefs.key || null,
+          byoModel: prefs.model || null,
         }),
       });
     },
@@ -1141,34 +1316,36 @@ function GameReviewPage() {
     onSuccess: (d) => setWritebackPreview(d),
   });
 
-  const runBrowserEngine = async () => {
-    if (!activePly) return;
-    setEngineError(null);
-    setEngineProgress("Starting engine analysis…");
-    try {
-      const analysis = await runStockfishInBrowser({
-        fen: activePly.fenBefore,
-        pass: 1,
-        onProgress: setEngineProgress,
-      });
-      await apiJson(`/api/games/${gameId}/evidence`, {
-        method: "POST",
-        body: JSON.stringify({ ...analysis, fen: activePly.fenBefore }),
-      });
-      setEngineProgress(`Analysis complete (depth ${analysis.depth})`);
-      qc.invalidateQueries({ queryKey: ["game", gameId] });
-    } catch (err) {
-      setEngineError(err instanceof Error ? err.message : "Engine error");
-      setEngineProgress(null);
-    }
-  };
-
   if (!session.data?.signedIn) return <SignInCard />;
   if (gameQ.isLoading || !gameQ.data) return <p className="muted">Loading game…</p>;
 
-  const { game, deterministicNote, coachingNotes } = gameQ.data;
-  const deviationPly = game.deviation.kind !== "none" ? game.deviation.ply : null;
-  const shapes = game.deviation.kind !== "none" ? game.deviation.expected.shapes : [];
+  const { game, scoreSummary, keyMoments, deterministicNote, coachingNotes } = gameQ.data;
+  const myScore = game.playerColor === "white" ? scoreSummary.white : scoreSummary.black;
+  const activeDigest = liveDigest ?? gameQ.data.cachedDigest;
+  const digestById = new Map((activeDigest?.moments ?? []).map((m) => [m.id, m]));
+  const currentScore = activePly?.evalBefore ?? activePly?.evalAfter ?? null;
+  const whiteRibbonPct = currentScore
+    ? currentScore.kind === "mate"
+      ? currentScore.whiteSign > 0 ? 100 : 0
+      : whiteWinPctFromCpLocal(currentScore.whiteCp)
+    : 50;
+
+  const isHintHidden = Boolean(
+    hideHints &&
+      activePly &&
+      keyMoments.some((km) => km.ply === activePly.ply) &&
+      !revealedPlys.includes(activePly.ply),
+  );
+
+  const boardShapes: string[] = [];
+  if (!isHintHidden && activePly) {
+    if (game.deviation.kind !== "none" && game.deviation.ply === activePly.ply) {
+      boardShapes.push(...game.deviation.expected.shapes);
+    }
+    if (activePly.bestUci && activePly.bestUci.length >= 4 && activePly.judgment) {
+      boardShapes.push(`G${activePly.bestUci.slice(0, 4)}`);
+    }
+  }
 
   return (
     <div>
@@ -1178,25 +1355,44 @@ function GameReviewPage() {
             {game.openingName ?? game.id}
           </h1>
           <p className="page-sub">
-            Playing {game.playerColor}, {game.plies.length} half-moves recorded
+            Playing {game.playerColor}, {game.plies.length} half-moves
+            {!game.hasLichessAnalysis && " · no Lichess eval yet"}
           </p>
         </div>
-        <Link to="/" className="btn-link secondary sm">Back to games</Link>
+        <div className="row">
+          <a
+            href={`https://lichess.org/${game.id}`}
+            target="_blank"
+            rel="noreferrer"
+            className="btn-link ghost sm"
+          >
+            Open on Lichess
+          </a>
+          <Link to="/" className="btn-link secondary sm">Back to games</Link>
+        </div>
       </div>
 
       <div className="review-grid">
         <div className="board-col">
           <div className="board-pedestal">
+            <div className="eval-ribbon-wrap" aria-label="Evaluation bar">
+              <div className="eval-ribbon">
+                <div className="eval-ribbon-white" style={{ width: `${whiteRibbonPct}%` }} />
+              </div>
+              <span className="eval-ribbon-label">{formatWhiteEval(currentScore)}</span>
+            </div>
+
             {activePly && (
-              <BoardView fen={activePly.fenBefore} orientation={game.playerColor} shapes={shapes} />
+              <BoardView fen={activePly.fenBefore} orientation={game.playerColor} shapes={boardShapes} />
             )}
+
             <div className="row" style={{ justifyContent: "center", marginTop: 12 }}>
               <button className="secondary sm" onClick={() => setPlyIdx((p) => Math.max(0, (p ?? 0) - 1))}>
-                Previous
+                Prev
               </button>
               <span className="tag tabular">
-                Move {Math.ceil((activePly?.ply ?? 1) / 2)} ({activePly?.ply ?? 0}/{game.plies.length})
-                {activePly && activePly.winPctLoss >= 5 ? `, -${activePly.winPctLoss.toFixed(0)}%` : ""}
+                Move {Math.ceil((activePly?.ply ?? 1) / 2)} · {activePly?.ply ?? 0}/{game.plies.length}
+                {activePly && activePly.judgment ? ` · ${activePly.judgment}` : ""}
               </span>
               <button
                 className="secondary sm"
@@ -1204,96 +1400,202 @@ function GameReviewPage() {
               >
                 Next
               </button>
-              {deviationPly !== null && (
-                <button
-                  className="ghost sm"
-                  onClick={() => setPlyIdx(Math.max(0, deviationPly - 1))}
-                >
-                  Jump to deviation
-                </button>
+            </div>
+
+            <div className="between" style={{ marginTop: 10 }}>
+              <button className="ghost sm" onClick={() => runBrowserEngine()}>
+                Check position (SF19)
+              </button>
+              {engineProgress && (
+                <span className="muted" style={{ fontSize: "0.78rem" }}>{engineProgress}</span>
               )}
             </div>
-            <div style={{ marginTop: 10 }}>
-              <button style={{ width: "100%" }} onClick={runBrowserEngine}>
-                Analyze position
-              </button>
-            </div>
-            {engineProgress && (
-              <p className="muted" style={{ textAlign: "center", fontSize: "0.84rem", margin: "8px 0 0" }}>
-                {engineProgress}
-              </p>
-            )}
             {engineError && <p className="tag bad wrap-tag" style={{ marginTop: 8 }}>{engineError}</p>}
           </div>
         </div>
 
         <div>
-          {game.deviation.kind !== "none" && (
-            <section className="sheet-note">
-              <div className="between" style={{ marginBottom: 8 }}>
-                <h3>{game.deviation.kind === "player" ? "Outside your Study" : "New opponent move"}</h3>
-                <span className={`tag ${game.deviation.kind === "player" ? "warn" : ""} tabular`}>
-                  Move {Math.ceil(game.deviation.ply / 2)}
-                </span>
+          <section className="score-strip" aria-label="Game scoring summary">
+            <div className="score-stat">
+              <div className="score-stat-label">
+                Accuracy {myScore.source === "lichess" ? "" : myScore.source === "computed" ? "(est)" : ""}
               </div>
-              <p style={{ margin: "4px 0 6px" }}>
-                Played <strong className="code-text">{game.deviation.playedSan}</strong>. Your Study recommends{" "}
-                <strong className="code-text" style={{ color: "var(--pine)" }}>
-                  {game.deviation.expected.expectedSan}
-                </strong>{" "}
-                <span className="muted">({game.deviation.expected.chapterName})</span>.
-              </p>
-              {game.deviation.expected.notesVerbatim.map((note, i) => (
-                <blockquote key={i} className="study-quote">
-                  &ldquo;{note}&rdquo;
-                </blockquote>
-              ))}
-            </section>
-          )}
-
-          <section className="sheet-note">
-            <div className="between" style={{ marginBottom: 8 }}>
-              <h3>Position summary</h3>
-              <span className="tag">Verified facts</span>
+              <div className="score-stat-val">{myScore.accuracy !== null ? `${myScore.accuracy}%` : "—"}</div>
             </div>
-            <p style={{ margin: "0 0 14px", color: "var(--ink-soft)" }}>
-              {deterministicNote ?? "This opening matched your imported Studies. Run engine analysis on any move to check deeper tactics."}
-            </p>
-            <div className="row">
-              <input
-                aria-label="Ask the grounded coach"
-                placeholder="Ask about this position"
-                value={question}
-                onChange={(e) => setQuestion(e.target.value)}
-                style={{ flex: 1, minWidth: 180 }}
-              />
-              <button onClick={() => askCoach.mutate()} disabled={askCoach.isPending}>
-                {askCoach.isPending ? "Checking…" : "Ask coach"}
-              </button>
+            <div className="score-stat">
+              <div className="score-stat-label">ACPL</div>
+              <div className="score-stat-val">{myScore.acpl !== null ? myScore.acpl : "—"}</div>
             </div>
-            {askCoach.error && <p className="tag bad wrap-tag" style={{ marginTop: 8 }}>{askCoach.error.message}</p>}
+            <div className="score-stat">
+              <div className="score-stat-label"><span className="dot mistake" />Mistakes</div>
+              <div className="score-stat-val">{myScore.mistake}</div>
+            </div>
+            <div className="score-stat">
+              <div className="score-stat-label"><span className="dot blunder" />Blunders</div>
+              <div className="score-stat-val">{myScore.blunder}</div>
+            </div>
           </section>
 
-          {coachingNotes.map((n) => (
-            <section key={n.id} className="sheet-note">
-              <div className="between" style={{ marginBottom: 6 }}>
-                <span className="muted">{n.question ?? "Post-game review"}</span>
-                <span className={`tag ${n.result.kind === "verified" ? "good" : "warn"}`}>
-                  {n.result.kind === "verified" ? "Checked" : "Fallback note"}
-                </span>
+          <section className="ledger-section">
+            <div className="ledger-head">
+              <div>
+                <h3>Key moments</h3>
+                {activeDigest ? (
+                  <p className="muted" style={{ margin: "2px 0 0", fontSize: "0.86rem" }}>
+                    {activeDigest.summary}
+                  </p>
+                ) : digestMut.isPending ? (
+                  <p className="muted" style={{ margin: "2px 0 0", fontSize: "0.86rem" }}>
+                    Preparing calm coaching notes…
+                  </p>
+                ) : null}
               </div>
-              <p style={{ margin: 0 }}>{n.result.text}</p>
-              {n.result.verdict.reasons && n.result.verdict.reasons.length > 0 && (
-                <p className="muted" style={{ margin: "6px 0 0", fontSize: "0.82rem" }}>
-                  {n.result.verdict.reasons[0]}
+              <div className="row" style={{ gap: 6 }}>
+                <span className={`tag ${activeDigest ? (activeDigest.source === "deterministic_template" ? "" : "good") : ""}`}>
+                  {digestMut.isPending ? "Preparing…" : activeDigest ? "Ready" : "Loading"}
+                </span>
+                <label className="row" style={{ fontSize: "0.78rem", color: "var(--muted)", cursor: "pointer", gap: 5 }}>
+                  <input
+                    type="checkbox"
+                    checked={hideHints}
+                    onChange={(e) => {
+                      setHideHints(e.target.checked);
+                      setRevealedPlys([]);
+                    }}
+                  />
+                  <span>Hide best</span>
+                </label>
+              </div>
+            </div>
+
+            {activeDigest?.takeaway && (
+              <p className="study-quote" style={{ marginBottom: 12 }}>
+                {activeDigest.takeaway}
+              </p>
+            )}
+
+            {activeDigest?.source === "deterministic_template" && activeDigest.fallbackReason?.includes("limit") && (
+              <p className="muted" style={{ fontSize: "0.8rem", margin: "4px 0 10px" }}>
+                Free AI quota reached — showing verified deterministic facts.{" "}
+                <Link to="/leaks" style={{ color: "var(--cobalt)" }}>Add a free Google AI key</Link>.
+              </p>
+            )}
+
+            <div className="ledger-list">
+              {keyMoments.map((km) => {
+                const dm = digestById.get(km.id);
+                const isSelected = activePly?.ply === km.ply;
+                const concealed = hideHints && !revealedPlys.includes(km.ply);
+                const dotCls =
+                  km.judgment === "Blunder"
+                    ? "blunder"
+                    : km.judgment === "Mistake"
+                      ? "mistake"
+                      : km.judgment === "Study"
+                        ? "study"
+                        : km.judgment === "Inaccuracy"
+                          ? "inacc"
+                          : "good";
+                return (
+                  <button
+                    key={km.id}
+                    type="button"
+                    className={`moment-row ${isSelected ? "active" : ""}`}
+                    onClick={() => setPlyIdx(Math.max(0, km.ply - 1))}
+                  >
+                    <div className="moment-top">
+                      <span className="row" style={{ gap: 7, flexWrap: "nowrap" }}>
+                        <span className={`dot ${dotCls}`} />
+                        <span className="code-text" style={{ fontWeight: 600 }}>
+                          {km.moveNumber}{km.mover === "white" ? "." : "..."}{km.playedSan}
+                        </span>
+                        {!concealed && km.bestSan && km.bestSan !== km.playedSan && (
+                          <span className="muted code-text">→ {km.bestSan}</span>
+                        )}
+                      </span>
+                      <span className={`tag ${km.judgment === "Blunder" ? "bad" : km.judgment === "Mistake" ? "warn" : km.judgment === "Study" ? "good" : ""}`}>
+                        {km.judgment}
+                      </span>
+                    </div>
+
+                    {concealed ? (
+                      <div className="between" style={{ width: "100%" }}>
+                        <span className="muted" style={{ fontSize: "0.84rem" }}>Try spotting the better move before revealing.</span>
+                        <span
+                          className="tag cobalt"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setRevealedPlys((prev) => [...prev, km.ply]);
+                          }}
+                        >
+                          Show
+                        </span>
+                      </div>
+                    ) : (
+                      <>
+                        <div className="moment-headline">{dm?.headline ?? `Move ${km.moveNumber} (${km.playedSan})`}</div>
+                        <p className="moment-body">{dm?.why ?? km.deterministicFallback}</p>
+                        {dm?.plan && <p className="moment-plan">{dm.plan}</p>}
+                        {km.studyNote && (
+                          <blockquote className="study-quote" style={{ fontSize: "0.86rem", marginTop: 6 }}>
+                            &ldquo;{km.studyNote}&rdquo;
+                          </blockquote>
+                        )}
+                        {km.witnessPv.length > 0 && (
+                          <div className="pv-strip">Line: {km.witnessPv.slice(0, 6).join(" ")}</div>
+                        )}
+                      </>
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+          </section>
+
+          <details className="disclosure">
+            <summary>
+              <span>Ask about this position</span>
+              <span className="muted">+</span>
+            </summary>
+            <div className="disclosure-body">
+              {deterministicNote && (
+                <p className="muted" style={{ margin: "0 0 12px", fontSize: "0.86rem" }}>
+                  {deterministicNote}
                 </p>
               )}
-            </section>
-          ))}
+              <div className="row">
+                <input
+                  aria-label="Ask the grounded coach"
+                  placeholder="Ask about this position"
+                  value={question}
+                  onChange={(e) => setQuestion(e.target.value)}
+                  style={{ flex: 1, minWidth: 180 }}
+                />
+                <button onClick={() => askCoach.mutate()} disabled={askCoach.isPending}>
+                  {askCoach.isPending ? "Checking…" : "Ask coach"}
+                </button>
+              </div>
+              {askCoach.error && <p className="tag bad wrap-tag" style={{ marginTop: 8 }}>{askCoach.error.message}</p>}
+              {coachingNotes.map((n) => (
+                <div key={n.id} style={{ marginTop: 12, paddingTop: 12, borderTop: "1px solid var(--rule)" }}>
+                  <div className="between" style={{ marginBottom: 4 }}>
+                    <span className="muted" style={{ fontSize: "0.82rem" }}>{n.question ?? "Post-game review"}</span>
+                    <span className={`tag ${n.result.kind === "verified" ? "good" : "warn"}`}>
+                      {n.result.kind === "verified" ? "Checked" : "Fallback note"}
+                    </span>
+                  </div>
+                  <p style={{ margin: 0, fontSize: "0.9rem" }}>{n.result.text}</p>
+                </div>
+              ))}
+            </div>
+          </details>
 
-          <section className="sheet-note">
-            <div className="between" style={{ flexWrap: "wrap" }}>
-              <h3>Save back to Lichess Study</h3>
+          <details className="disclosure">
+            <summary>
+              <span>Save back to Lichess Study</span>
+              <span className="muted">+</span>
+            </summary>
+            <div className="disclosure-body">
               <div className="row">
                 {(studiesQ.data?.studies.length ?? 0) > 1 && (
                   <select
@@ -1311,18 +1613,18 @@ function GameReviewPage() {
                   Preview PGN
                 </button>
               </div>
+              {writebackPreview && (
+                <div style={{ marginTop: 10 }}>
+                  <p className="muted" style={{ margin: "0 0 6px" }}>
+                    {writebackPreview.readOnlyCopyOnly
+                      ? "Read-only mode. Copy this PGN into Lichess manually."
+                      : "Dry-run preview before writing to your Study chapter."}
+                  </p>
+                  <pre className="pgn-box">{writebackPreview.pgn}</pre>
+                </div>
+              )}
             </div>
-            {writebackPreview && (
-              <div style={{ marginTop: 10 }}>
-                <p className="muted" style={{ margin: "0 0 6px" }}>
-                  {writebackPreview.readOnlyCopyOnly
-                    ? "Read-only mode. Copy this PGN into Lichess manually."
-                    : "Dry-run preview before writing to your Study chapter."}
-                </p>
-                <pre className="pgn-box">{writebackPreview.pgn}</pre>
-              </div>
-            )}
-          </section>
+          </details>
         </div>
       </div>
     </div>
@@ -1343,8 +1645,22 @@ const LEAK_LABELS: Record<string, string> = {
 function LeaksPage() {
   const session = useSession();
   const qc = useQueryClient();
-  const [byoKey, setByoKey] = useState(() => window.sessionStorage.getItem("chess_coach_byo_google_key") ?? "");
+  const initialPrefs = useMemo(() => readByoPrefs(), []);
+  const [byoKey, setByoKey] = useState(initialPrefs.key);
+  const [byoModel, setByoModel] = useState(initialPrefs.model);
+  const [rememberDevice, setRememberDevice] = useState(initialPrefs.remember);
   const [savedToast, setSavedToast] = useState(false);
+  const [testResult, setTestResult] = useState<{ ok: boolean; message: string } | null>(null);
+
+  const testKeyMut = useMutation({
+    mutationFn: () =>
+      apiJson<{ ok: boolean; message: string }>("/api/ai/test-key", {
+        method: "POST",
+        body: JSON.stringify({ apiKey: byoKey.trim(), model: byoModel }),
+      }),
+    onSuccess: (res) => setTestResult(res),
+    onError: (err) => setTestResult({ ok: false, message: err instanceof Error ? err.message : "Test failed" }),
+  });
 
   const leaksQ = useQuery({
     queryKey: ["leaks"],
@@ -1376,6 +1692,7 @@ function LeaksPage() {
 
   const entries = Object.entries(leaksQ.data?.totals ?? {});
   const maxVal = Math.max(1, ...entries.map(([, v]) => v));
+  const looksLikeGoogleKey = byoKey.trim().length === 0 || /^AIza[A-Za-z0-9_-]{20,}$/.test(byoKey.trim());
 
   return (
     <div>
@@ -1438,34 +1755,121 @@ function LeaksPage() {
 
       <section className="ledger-section">
         <div className="ledger-head" style={{ marginBottom: 12 }}>
-          <h3>Optional AI key</h3>
-        </div>
-        <p className="muted" style={{ marginTop: 0, maxWidth: "60ch" }}>
-          Chess Coach works without an API key using built-in free analysis. You can optionally save your own
-          Google AI Studio key for this browser tab only.
-        </p>
-        <div className="row" style={{ maxWidth: 540 }}>
-          <input
-            type="password"
-            aria-label="Optional Google AI Studio key"
-            placeholder="Google AI Studio key"
-            value={byoKey}
-            onChange={(e) => {
-              setByoKey(e.target.value);
-              setSavedToast(false);
-            }}
-            style={{ flex: 1, minWidth: 200 }}
-          />
-          <button
-            className="secondary"
-            onClick={() => {
-              if (byoKey.trim()) window.sessionStorage.setItem("chess_coach_byo_google_key", byoKey.trim());
-              else window.sessionStorage.removeItem("chess_coach_byo_google_key");
-              setSavedToast(true);
-            }}
+          <h3>Optional Google AI Studio key</h3>
+          <a
+            href="https://aistudio.google.com/apikey"
+            target="_blank"
+            rel="noreferrer"
+            className="btn-link secondary sm"
           >
-            {savedToast ? "Saved" : "Save"}
-          </button>
+            Get free key
+          </a>
+        </div>
+        <p className="muted" style={{ marginTop: 0, maxWidth: "62ch", fontSize: "0.9rem" }}>
+          Works out of the box using built-in Cloudflare Workers AI (Gemma 4 26B). Add your own free Google AI
+          Studio key for much higher daily limits (never saved on our server). Note: Google&rsquo;s free tier may
+          use prompts to improve their models.
+        </p>
+
+        <div style={{ display: "grid", gap: 12, maxWidth: 540 }}>
+          <label>
+            <span className="muted">Model choice</span>
+            <select
+              aria-label="Google AI Studio model"
+              value={byoModel}
+              onChange={(e) => {
+                setByoModel(e.target.value);
+                setSavedToast(false);
+                setTestResult(null);
+              }}
+            >
+              {BYO_MODELS_UI.map((m) => (
+                <option key={m.id} value={m.id}>{m.label}</option>
+              ))}
+            </select>
+          </label>
+
+          <label>
+            <span className="muted">API key</span>
+            <input
+              type="password"
+              aria-label="Optional Google AI Studio key"
+              placeholder="Google AI Studio key"
+              value={byoKey}
+              onChange={(e) => {
+                setByoKey(e.target.value);
+                setSavedToast(false);
+                setTestResult(null);
+              }}
+            />
+          </label>
+          {!looksLikeGoogleKey && (
+            <span className="tag warn wrap-tag">Google AI Studio keys usually start with AIza…</span>
+          )}
+
+          <div className="radio-row" role="radiogroup" aria-label="Key storage preference">
+            <label className="radio-opt">
+              <input
+                type="radio"
+                name="byoStorage"
+                checked={!rememberDevice}
+                onChange={() => {
+                  setRememberDevice(false);
+                  setSavedToast(false);
+                }}
+              />
+              <span>This tab only</span>
+            </label>
+            <label className="radio-opt">
+              <input
+                type="radio"
+                name="byoStorage"
+                checked={rememberDevice}
+                onChange={() => {
+                  setRememberDevice(true);
+                  setSavedToast(false);
+                }}
+              />
+              <span>Remember on this device</span>
+            </label>
+          </div>
+
+          <div className="row">
+            <button
+              className="secondary"
+              onClick={() => {
+                saveByoPrefs(byoKey, byoModel, rememberDevice);
+                setSavedToast(true);
+              }}
+            >
+              {savedToast ? "Saved" : "Save"}
+            </button>
+            <button
+              className="ghost"
+              disabled={!byoKey.trim() || testKeyMut.isPending}
+              onClick={() => testKeyMut.mutate()}
+            >
+              {testKeyMut.isPending ? "Testing…" : "Test key"}
+            </button>
+            {byoKey.trim() && (
+              <button
+                className="ghost sm"
+                onClick={() => {
+                  setByoKey("");
+                  saveByoPrefs("", byoModel, false);
+                  setTestResult(null);
+                  setSavedToast(true);
+                }}
+              >
+                Clear
+              </button>
+            )}
+          </div>
+          {testResult && (
+            <p className={`tag wrap-tag ${testResult.ok ? "good" : "bad"}`} style={{ margin: 0 }}>
+              {testResult.message}
+            </p>
+          )}
         </div>
       </section>
     </div>

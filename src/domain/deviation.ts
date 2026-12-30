@@ -12,10 +12,25 @@ import type {
   ValidatedFen,
 } from "./types.js";
 
+import {
+  classifyJudgment,
+  isConversionSlip,
+  LILA_PRE_MOVE_SEED_CP,
+  normalizeJudgmentName,
+  uciToSan,
+  type JudgmentName,
+} from "./lila-scoring.js";
+
 export interface RawLichessEval {
   readonly eval?: number;
   readonly cp?: number;
   readonly mate?: number;
+  readonly best?: string;
+  readonly variation?: string;
+  readonly judgment?: {
+    readonly name?: string;
+    readonly comment?: string;
+  };
 }
 
 export function normalizeLichessEval(raw: RawLichessEval | undefined): EngineScore | null {
@@ -43,13 +58,32 @@ export interface NormalizedPly {
   readonly fenAfter: ValidatedFen;
   readonly san: SanMove;
   readonly mover: Color;
+  readonly evalBefore: EngineScore | null;
   readonly evalAfter: EngineScore | null;
   readonly winPctLoss: number;
+  readonly bestUci: string | null;
+  readonly bestSan: SanMove | null;
+  readonly variation: readonly SanMove[];
+  readonly judgment: JudgmentName | null;
+  readonly judgmentComment: string | null;
+  readonly clockSec: number | null;
+  readonly timeSpentSec: number | null;
+  readonly conversionSlip: boolean;
+}
+
+function parseVariationSan(raw: string | undefined): SanMove[] {
+  if (!raw) return [];
+  return raw
+    .trim()
+    .split(/\s+/)
+    .filter((tok) => tok.length > 0 && !/^\d+\.+$/.test(tok))
+    .slice(0, 10) as SanMove[];
 }
 
 export function parseGamePlies(args: {
   readonly pgn: string;
   readonly analysis?: readonly RawLichessEval[];
+  readonly clocks?: readonly number[];
 }): NormalizedPly[] {
   const parsed = parsePgn(args.pgn)[0];
   if (!parsed) return [];
@@ -62,7 +96,8 @@ export function parseGamePlies(args: {
   const plies: NormalizedPly[] = [];
   let node = parsed.moves;
   let ply = 0;
-  let prevScore: EngineScore | null = { kind: "cp", whiteCp: asWhiteCp(20) };
+  let prevScore: EngineScore | null = { kind: "cp", whiteCp: asWhiteCp(LILA_PRE_MOVE_SEED_CP) };
+  let lastClockByColor: { white: number | null; black: number | null } = { white: null, black: null };
 
   while (node.children.length > 0) {
     const child = node.children[0];
@@ -76,14 +111,43 @@ export function parseGamePlies(args: {
     pos.play(move);
     const fenAfter = makeFen(pos.toSetup()) as ValidatedFen;
 
-    const evalAfter = normalizeLichessEval(args.analysis?.[ply]);
+    const rawEval = args.analysis?.[ply];
+    const evalBefore = prevScore;
+    const evalAfter = normalizeLichessEval(rawEval);
+    const isMateDelivered = child.data.san.endsWith("#");
+
     let winPctLoss = 0;
-    if (prevScore && evalAfter) {
+    if (!isMateDelivered && evalBefore && evalAfter) {
       winPctLoss = Math.max(
         0,
-        scoreToMoverWinPct(prevScore, mover) - scoreToMoverWinPct(evalAfter, mover),
+        scoreToMoverWinPct(evalBefore, mover) - scoreToMoverWinPct(evalAfter, mover),
       );
     }
+
+    const bestUci = typeof rawEval?.best === "string" && rawEval.best.length >= 4 ? rawEval.best : null;
+    const bestSan = uciToSan(fenBefore, bestUci);
+    const variation = parseVariationSan(rawEval?.variation);
+    const lichessJudgment = normalizeJudgmentName(rawEval?.judgment?.name);
+    const judgment =
+      lichessJudgment ??
+      (evalBefore && evalAfter
+        ? classifyJudgment({
+            prev: evalBefore,
+            curr: evalAfter,
+            mover,
+            isCheckmateDelivered: isMateDelivered,
+          })
+        : null);
+    const judgmentComment = rawEval?.judgment?.comment ?? null;
+    const rawClock = args.clocks?.[ply];
+    const clockSec = typeof rawClock === "number" && Number.isFinite(rawClock) ? rawClock / 100 : null;
+    const prevMoverClock = lastClockByColor[mover];
+    const timeSpentSec =
+      clockSec !== null && prevMoverClock !== null ? Math.max(0, prevMoverClock - clockSec) : null;
+    if (clockSec !== null) lastClockByColor = { ...lastClockByColor, [mover]: clockSec };
+
+    const conversionSlip =
+      evalBefore && evalAfter ? isConversionSlip({ prev: evalBefore, curr: evalAfter, mover }) : false;
 
     plies.push({
       ply: ply + 1,
@@ -92,8 +156,17 @@ export function parseGamePlies(args: {
       fenAfter,
       san: child.data.san as SanMove,
       mover,
+      evalBefore,
       evalAfter,
       winPctLoss: Number(winPctLoss.toFixed(2)),
+      bestUci,
+      bestSan,
+      variation,
+      judgment,
+      judgmentComment,
+      clockSec,
+      timeSpentSec: timeSpentSec !== null ? Number(timeSpentSec.toFixed(1)) : null,
+      conversionSlip,
     });
 
     if (evalAfter) prevScore = evalAfter;

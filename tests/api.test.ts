@@ -346,4 +346,166 @@ describe("Hono API seam (real SQLite)", () => {
     };
     expect(gamesAfter.games[0]?.synced).toBe(true);
   });
+
+  it("generates and caches Tier 1 digest on @cf/google/gemma-4-26b-a4b-it and invalidates on Study update", async () => {
+    const { createNodeSqliteStore } = await import("../src/worker/db.js");
+    const { createApp } = await import("../src/worker/app.js");
+    const { parseEnv } = await import("../src/worker/env.js");
+    const store = await createNodeSqliteStore(":memory:");
+    const calledModels: string[] = [];
+    const mockAi = {
+      async run(model: string) {
+        calledModels.push(model);
+        return {
+          choices: [
+            {
+              message: {
+                content: JSON.stringify({
+                  summary: "Good opening focus with one key moment to review.",
+                  takeaway: "Stay calm and check central replies.",
+                  moments: [
+                    {
+                      id: "M1",
+                      ply: 1,
+                      headline: "Opening move check",
+                      why: "Played e4 calmly to fight for the center.",
+                      plan: "Develop smoothly and castle early.",
+                      fact_refs: ["F1"],
+                    },
+                  ],
+                }),
+              },
+            },
+          ],
+        };
+      },
+    };
+    const mockFetch: typeof fetch = async (input) => {
+      const url = String(input);
+      if (url.includes("tablebase.lichess.ovh")) {
+        return new Response(
+          JSON.stringify({
+            category: "win",
+            dtz: 12,
+            moves: [{ san: "Kh6", uci: "h5h6", category: "loss", dtz: -11 }],
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.includes("generativelanguage.googleapis.com")) {
+        return new Response(JSON.stringify({ candidates: [{ content: { parts: [{ text: '{"ok":true}' }] } }] }), {
+          status: 200,
+        });
+      }
+      return new Response("{}", { status: 404 });
+    };
+    const stubLichess = {
+      fetchStudyPgn: async () => "1. e4 e5 *",
+      fetchUserProfile: async () => ({ username: "t", perfs: { rapid: null, blitz: null, bullet: null, classical: null, puzzle: null }, counts: { all: 0, win: 0, loss: 0, draw: 0 } }),
+      fetchUserActivity: async () => [],
+      fetchUserStudiesList: async () => [],
+      fetchUserGameSummaries: async () => [],
+      fetchGamesByIds: async () => [],
+      fetchUserGames: async () => [],
+      fetchExplorerStats: async () => ({ kind: "none" as const }),
+      updateStudyChapterMoves: async () => ({ ok: true, error: null, chapterOverflow: false }),
+      importStudyChapter: async () => ({ ok: true, error: null, chapterOverflow: false }),
+    };
+
+    const app = createApp({
+      store,
+      config: parseEnv({
+        APP_ENV: "test",
+        DEV_AUTH_BYPASS: "true",
+        WORKERS_AI_MODEL: "@cf/meta/llama-3.1-8b-instruct-fp8-fast",
+      }),
+      lichess: stubLichess,
+      ai: mockAi,
+      fetchImpl: mockFetch,
+    });
+
+    const { token } = (await (
+      await app.request("/api/auth/dev-login", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ username: "tester", canWriteStudy: true }),
+      })
+    ).json()) as { token: string };
+    const hdr = { "Content-Type": "application/json", "x-session-token": token };
+
+    const health = (await (await app.request("/api/health")).json()) as { workersAiModel: string };
+    expect(health.workersAiModel).toBe("@cf/google/gemma-4-26b-a4b-it");
+
+    await app.request("/api/games/sync", {
+      method: "POST",
+      headers: hdr,
+      body: JSON.stringify({
+        games: [
+          {
+            id: "gmDigest1",
+            speed: "rapid",
+            pgn: "1. e4 e5 2. Nf3 Nc6 *",
+            playerColor: "white",
+            playerRating: 1500,
+            openingName: "King's Pawn",
+            accuracy: 92,
+            analysis: [{ eval: 20 }, { eval: 22 }, { eval: 25 }, { eval: 20 }],
+            whiteAnalysis: { accuracy: 92, acpl: 15, inaccuracy: 0, mistake: 0, blunder: 0 },
+            blackAnalysis: { accuracy: 90, acpl: 18, inaccuracy: 0, mistake: 0, blunder: 0 },
+            clocks: [60000, 60000, 59500, 59000],
+          },
+        ],
+      }),
+    });
+
+    const detail = (await (await app.request("/api/games/gmDigest1", { headers: hdr })).json()) as {
+      scoreSummary: { white: { source: string; accuracy: number } };
+      keyMoments: unknown[];
+    };
+    expect(detail.scoreSummary.white.source).toBe("lichess");
+    expect(detail.scoreSummary.white.accuracy).toBe(92);
+    expect(detail.keyMoments.length).toBeGreaterThanOrEqual(1);
+
+    const d1 = (await (await app.request("/api/games/gmDigest1/digest", { method: "POST", headers: hdr, body: "{}" })).json()) as {
+      cacheHit: boolean;
+      digest: { model: string };
+    };
+    expect(d1.cacheHit).toBe(false);
+    expect(d1.digest.model).toBe("@cf/google/gemma-4-26b-a4b-it");
+    expect(calledModels[0]).toBe("@cf/google/gemma-4-26b-a4b-it");
+
+    const d2 = (await (await app.request("/api/games/gmDigest1/digest", { method: "POST", headers: hdr, body: "{}" })).json()) as {
+      cacheHit: boolean;
+    };
+    expect(d2.cacheHit).toBe(true);
+
+    // Re-importing a Study must invalidate stale digest cache!
+    await app.request("/api/studies/import", {
+      method: "POST",
+      headers: hdr,
+      body: JSON.stringify({ studyId: "stFresh1", title: "Fresh Study", pgn: "1. e4 c5 *" }),
+    });
+    const d3 = (await (await app.request("/api/games/gmDigest1/digest", { method: "POST", headers: hdr, body: "{}" })).json()) as {
+      cacheHit: boolean;
+    };
+    expect(d3.cacheHit).toBe(false);
+
+    // BYO Google AI Studio test-key route succeeds without persisting key
+    const keyRes = (await (
+      await app.request("/api/ai/test-key", {
+        method: "POST",
+        headers: hdr,
+        body: JSON.stringify({ apiKey: "AIzaFakeKeyForUnitTest1234567890", model: "gemma-4-31b-it" }),
+      })
+    ).json()) as { ok: boolean; model: string };
+    expect(keyRes.ok).toBe(true);
+    expect(keyRes.model).toBe("gemma-4-31b-it");
+
+    // Tablebase inverts opponent POV ("loss" -> "win")
+    const tb = (await (
+      await app.request(`/api/tablebase?fen=${encodeURIComponent("8/8/8/7k/8/8/6Q1/7K w - - 0 1")}`, { headers: hdr })
+    ).json()) as { available: boolean; bestMoves: { category: string }[] };
+    expect(tb.available).toBe(true);
+    expect(tb.bestMoves[0]?.category).toBe("win");
+  });
 });

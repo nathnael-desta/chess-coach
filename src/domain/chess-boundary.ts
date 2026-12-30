@@ -59,8 +59,11 @@ export function asWhiteCp(value: number): WhiteCp {
   return value as WhiteCp;
 }
 
+const LILA_CEILING = 1000;
+
 export function whiteWinPct(whiteCp: WhiteCp): number {
-  return 50 + 50 * (2 / (1 + Math.exp(-0.00368208 * whiteCp)) - 1);
+  const ceiled = Math.max(-LILA_CEILING, Math.min(LILA_CEILING, whiteCp));
+  return 50 + 50 * (2 / (1 + Math.exp(-0.00368208 * ceiled)) - 1);
 }
 
 export function toMoverWinPct(whiteCp: WhiteCp, mover: Color): MoverWinPct {
@@ -72,7 +75,7 @@ export function scoreToMoverWinPct(score: EngineScore, mover: Color): MoverWinPc
   if (score.kind === "cp") {
     return toMoverWinPct(score.whiteCp, mover);
   }
-  const whiteMateCp = asWhiteCp(score.whiteSign * 10000);
+  const whiteMateCp = asWhiteCp(score.whiteSign * LILA_CEILING);
   return toMoverWinPct(whiteMateCp, mover);
 }
 
