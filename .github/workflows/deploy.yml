@@ -11,6 +11,10 @@ on:
         description: "Infisical folder path"
         required: true
         default: "/"
+      project_id:
+        description: "Infisical project ID (optional if INFISICAL_PROJECT_ID variable is set)"
+        required: false
+        default: ""
 
 permissions:
   contents: read
@@ -18,6 +22,7 @@ permissions:
 jobs:
   deploy:
     runs-on: ubuntu-latest
+    environment: "Antigravity VM"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -33,7 +38,7 @@ jobs:
           method: universal
           client-id: ${{ secrets.INFISICAL_CLIENT_ID }}
           client-secret: ${{ secrets.INFISICAL_CLIENT_SECRET }}
-          project-id: ${{ vars.INFISICAL_PROJECT_ID }}
+          project-id: ${{ inputs.project_id || vars.INFISICAL_PROJECT_ID }}
           env-slug: ${{ inputs.env_slug }}
           secret-path: ${{ inputs.secret_path }}
           export-type: env
