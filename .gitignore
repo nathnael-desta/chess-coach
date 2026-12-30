@@ -10,3 +10,5 @@ tmp/
 .local-dev*
 *.sqlite
 target/
+wrangler.deploy.*.json
+wrangler.secrets.*.json
