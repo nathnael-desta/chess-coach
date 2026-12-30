@@ -244,6 +244,133 @@ export function createApp(deps: AppDeps) {
     });
   });
 
+  const OAUTH_COOKIE = "chess_coach_oauth";
+  const isSecureApp = deps.config.PUBLIC_APP_URL.startsWith("https://");
+
+  function toBase64Url(bytes: Uint8Array): string {
+    let bin = "";
+    for (const b of bytes) bin += String.fromCharCode(b);
+    return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+  }
+
+  function safeEqual(a: string, b: string): boolean {
+    if (a.length !== b.length) return false;
+    let diff = 0;
+    for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+    return diff === 0;
+  }
+
+  app.get("/auth/lichess/start", async (c) => {
+    const clientId = deps.config.LICHESS_CLIENT_ID;
+    if (!clientId) {
+      return c.json({ error: "Missing LICHESS_CLIENT_ID configuration." }, 500);
+    }
+    const wantWrite = c.req.query("write") === "1";
+    const verifierBytes = new Uint8Array(32);
+    crypto.getRandomValues(verifierBytes);
+    const verifier = toBase64Url(verifierBytes);
+    const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(verifier));
+    const challenge = toBase64Url(new Uint8Array(digest));
+
+    const stateBytes = new Uint8Array(16);
+    crypto.getRandomValues(stateBytes);
+    const state = toBase64Url(stateBytes);
+
+    setCookie(c, OAUTH_COOKIE, JSON.stringify({ state, verifier, canWriteStudy: wantWrite }), {
+      httpOnly: true,
+      sameSite: "Lax",
+      secure: isSecureApp,
+      path: "/",
+      maxAge: 600,
+    });
+
+    const redirectUri = `${deps.config.PUBLIC_APP_URL.replace(/\/$/, "")}/api/auth/lichess/callback`;
+    const scope = wantWrite ? "study:read study:write" : "study:read";
+    const authUrl = new URL("https://lichess.org/oauth");
+    authUrl.searchParams.set("response_type", "code");
+    authUrl.searchParams.set("client_id", clientId);
+    authUrl.searchParams.set("redirect_uri", redirectUri);
+    authUrl.searchParams.set("scope", scope);
+    authUrl.searchParams.set("code_challenge_method", "S256");
+    authUrl.searchParams.set("code_challenge", challenge);
+    authUrl.searchParams.set("state", state);
+
+    return c.redirect(authUrl.toString(), 302);
+  });
+
+  app.get("/auth/lichess/callback", async (c) => {
+    const rawCookie = getCookie(c, OAUTH_COOKIE);
+    deleteCookie(c, OAUTH_COOKIE, { path: "/" });
+    const oauthError = c.req.query("error");
+    if (oauthError) {
+      return c.redirect(`/?authError=${encodeURIComponent(oauthError)}`, 302);
+    }
+    const code = c.req.query("code");
+    const state = c.req.query("state");
+    if (!rawCookie || !code || !state) {
+      return c.json({ error: "Missing OAuth callback parameters." }, 400);
+    }
+    let stored: { state: string; verifier: string; canWriteStudy: boolean };
+    try {
+      stored = JSON.parse(rawCookie) as { state: string; verifier: string; canWriteStudy: boolean };
+    } catch {
+      return c.json({ error: "Invalid OAuth session cookie." }, 400);
+    }
+    if (!stored.state || !stored.verifier || !safeEqual(state, stored.state)) {
+      return c.json({ error: "Invalid OAuth state." }, 400);
+    }
+
+    const clientId = deps.config.LICHESS_CLIENT_ID;
+    if (!clientId) return c.json({ error: "Missing LICHESS_CLIENT_ID configuration." }, 500);
+    const fetcher = deps.fetchImpl ?? fetch;
+    const redirectUri = `${deps.config.PUBLIC_APP_URL.replace(/\/$/, "")}/api/auth/lichess/callback`;
+
+    const tokenRes = await fetcher("https://lichess.org/api/token", {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        grant_type: "authorization_code",
+        code,
+        code_verifier: stored.verifier,
+        redirect_uri: redirectUri,
+        client_id: clientId,
+      }).toString(),
+    });
+    if (!tokenRes.ok) {
+      return c.redirect("/?authError=token_exchange_failed", 302);
+    }
+    const tokenJson = (await tokenRes.json()) as { access_token?: string };
+    if (!tokenJson.access_token) {
+      return c.redirect("/?authError=missing_access_token", 302);
+    }
+
+    const acctRes = await fetcher("https://lichess.org/api/account", {
+      headers: { Authorization: `Bearer ${tokenJson.access_token}` },
+    });
+    if (!acctRes.ok) {
+      return c.redirect("/?authError=account_lookup_failed", 302);
+    }
+    const acct = (await acctRes.json()) as { username?: string };
+    if (!acct.username) {
+      return c.redirect("/?authError=missing_username", 302);
+    }
+
+    const { token } = await createPlayerSession({
+      store: deps.store,
+      lichessUsername: acct.username,
+      accessToken: tokenJson.access_token,
+      canWriteStudy: Boolean(stored.canWriteStudy),
+    });
+    setCookie(c, SESSION_COOKIE, token, {
+      httpOnly: true,
+      sameSite: "Lax",
+      secure: isSecureApp,
+      path: "/",
+      maxAge: 60 * 60 * 24 * 30,
+    });
+    return c.redirect("/", 302);
+  });
+
   app.post("/auth/logout", async (c) => {
     const token = c.req.header("x-session-token") ?? getCookie(c, SESSION_COOKIE);
     if (token) await deleteSession(deps.store, token);
