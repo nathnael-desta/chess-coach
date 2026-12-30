@@ -76,6 +76,16 @@ function resolveDatabaseId() {
   return created.uuid;
 }
 
+if (!process.env.CLOUDFLARE_API_TOKEN && process.env.cloudflare_api_token) {
+  process.env.CLOUDFLARE_API_TOKEN = process.env.cloudflare_api_token;
+}
+if (!process.env.CLOUDFLARE_ACCOUNT_ID && process.env.cloudflare_account_id) {
+  process.env.CLOUDFLARE_ACCOUNT_ID = process.env.cloudflare_account_id;
+}
+if (!process.env.CLOUDFLARE_D1_DATABASE_ID && process.env.cloudflare_d1_database_id) {
+  process.env.CLOUDFLARE_D1_DATABASE_ID = process.env.cloudflare_d1_database_id;
+}
+
 checkKeyPresence();
 
 const hasCfAuth = Boolean(
@@ -92,6 +102,10 @@ if (!hasCfAuth) {
 }
 
 const root = process.cwd();
+if (!dryRun && !fs.existsSync(path.join(root, "dist", "index.html"))) {
+  console.log("dist/ not found — running npm run build first...");
+  execFileSync("npm", ["run", "build"], { stdio: "inherit" });
+}
 const cfg = JSON.parse(fs.readFileSync(path.join(root, "wrangler.jsonc"), "utf8"));
 const bulk = {};
 for (const key of WORKER_SECRET_KEYS) {

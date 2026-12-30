@@ -14,7 +14,7 @@
     {
       "binding": "DB",
       "database_name": "chess-coach-db",
-      "database_id": "00000000-0000-0000-0000-000000000000"
+      "database_id": "5dd537eb-d510-405e-a1d3-ca22e7582031"
     }
   ],
   "ai": {

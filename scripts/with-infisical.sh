@@ -47,4 +47,9 @@ exec infisical run \
   --env "$ENV_SLUG" \
   --path "$SECRET_PATH" \
   ${TOKEN_ARGS[@]+"${TOKEN_ARGS[@]}"} \
-  -- "$@"
+  -- sh -c '
+    [ -z "${CLOUDFLARE_API_TOKEN:-}" ] && [ -n "${cloudflare_api_token:-}" ] && export CLOUDFLARE_API_TOKEN="$cloudflare_api_token"
+    [ -z "${CLOUDFLARE_ACCOUNT_ID:-}" ] && [ -n "${cloudflare_account_id:-}" ] && export CLOUDFLARE_ACCOUNT_ID="$cloudflare_account_id"
+    [ -z "${CLOUDFLARE_D1_DATABASE_ID:-}" ] && [ -n "${cloudflare_d1_database_id:-}" ] && export CLOUDFLARE_D1_DATABASE_ID="$cloudflare_d1_database_id"
+    exec "$@"
+  ' _ "$@"
