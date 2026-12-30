@@ -1,5 +1,5 @@
+import { extractMotifsFast } from "./blood-motifs.js";
 import { scoreToMoverWinPct, toPositionKey } from "./chess-boundary.js";
-import { extractMotifs } from "./motifs.js";
 import type {
   CoachingClaim,
   Color,
@@ -49,7 +49,7 @@ export function assemblePacket(args: {
     deviation: args.deviation,
     engine: args.engine,
     humanStats: args.humanStats,
-    motifs: extractMotifs(args.fen),
+    motifs: extractMotifsFast(args.fen),
   };
 }
 

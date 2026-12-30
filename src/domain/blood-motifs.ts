@@ -77,6 +77,20 @@ export function createBloodMotifEngine(module: WebAssembly.Module): BloodMotifEn
   };
 }
 
+let registeredEngine: BloodMotifEngine | null = null;
+
+export function registerBloodMotifEngine(engine: BloodMotifEngine | null): void {
+  registeredEngine = engine;
+}
+
+export function activeMotifBackend(): "blood-wasm-v3" | "chessops-ts" {
+  return registeredEngine ? registeredEngine.backend : "chessops-ts";
+}
+
+export function extractMotifsFast(fen: ValidatedFen): BoardMotifs {
+  return extractMotifsWithFallback(fen, registeredEngine);
+}
+
 export function extractMotifsWithFallback(
   fen: ValidatedFen,
   bloodEngine?: BloodMotifEngine | null,

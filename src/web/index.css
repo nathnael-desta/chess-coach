@@ -33,7 +33,7 @@ body {
   min-height: 100vh;
   max-width: 780px;
   margin: 0 auto;
-  padding: 14px 14px 80px;
+  padding: 14px 14px 92px;
 }
 
 .topbar {
@@ -59,18 +59,37 @@ body {
   right: 0;
   display: flex;
   justify-content: space-around;
+  align-items: center;
+  gap: 6px;
   background: var(--surface);
   border-top: 1px solid var(--border);
-  padding: 8px 6px max(8px, env(safe-area-inset-bottom));
+  padding: 6px 8px max(8px, env(safe-area-inset-bottom));
   z-index: 20;
+}
+
+@media (min-width: 780px) {
+  .nav-bar {
+    left: 50%;
+    right: auto;
+    width: 780px;
+    transform: translateX(-50%);
+    border-left: 1px solid var(--border);
+    border-right: 1px solid var(--border);
+    border-radius: 12px 12px 0 0;
+  }
 }
 
 .nav-link {
   color: var(--muted);
   text-decoration: none;
-  font-size: 0.85rem;
+  font-size: 0.88rem;
   font-weight: 600;
-  padding: 6px 12px;
+  min-height: 44px;
+  min-width: 76px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 10px 16px;
   border-radius: 8px;
 }
 
@@ -136,9 +155,10 @@ button {
   color: #071320;
   border: none;
   border-radius: 8px;
-  padding: 8px 12px;
+  min-height: 44px;
+  padding: 10px 14px;
   font-weight: 600;
-  font-size: 0.88rem;
+  font-size: 0.9rem;
   cursor: pointer;
 }
 
@@ -161,9 +181,17 @@ select {
   color: var(--text);
   border: 1px solid var(--border);
   border-radius: 8px;
-  padding: 8px 10px;
+  min-height: 44px;
+  padding: 10px 12px;
   font: inherit;
-  font-size: 0.9rem;
+  font-size: 0.92rem;
+}
+
+input[type="checkbox"],
+input[type="radio"] {
+  width: auto;
+  min-height: auto;
+  padding: 0;
 }
 
 textarea {

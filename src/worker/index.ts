@@ -1,10 +1,24 @@
+import { createBloodMotifEngine, registerBloodMotifEngine } from "../domain/blood-motifs.js";
+import bloodMotifsWasm from "../domain/blood_motifs_v3.wasm";
 import { createApp } from "./app.js";
 import { wrapD1 } from "./db.js";
 import { parseEnv, type WorkerBindings } from "./env.js";
 import { createHttpLichessAdapter } from "./lichess.js";
 
+let bloodInitAttempted = false;
+function ensureBloodEngine(): void {
+  if (bloodInitAttempted) return;
+  bloodInitAttempted = true;
+  try {
+    registerBloodMotifEngine(createBloodMotifEngine(bloodMotifsWasm));
+  } catch {
+    registerBloodMotifEngine(null);
+  }
+}
+
 export default {
   async fetch(request: Request, env: WorkerBindings): Promise<Response> {
+    ensureBloodEngine();
     if (!env.DB) {
       return new Response(JSON.stringify({ error: "Missing D1 binding DB" }), {
         status: 500,
