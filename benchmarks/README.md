@@ -56,3 +56,19 @@ node bench-motifs-and-personalization.mjs
    - Full personalization pass (5 games: parse PGN + 4-field legal-EP transposition DAG + `P_reach × ΔWin%` + silent rating-band inference + FSRS-6 live auto-credit + leak buckets): **`28.43 ms` total (`5.69 ms/game` avg vs. `10 ms` Workers Free CPU cap)** → run single-game sync on Worker or batch imports client-side/queued!
    - Transposition hit (`QGD` via `1.c4 e6 2.Nc3 Nf6 3.d4 d5`): **`true`**. Silent rating median inferred: **`3195`**. FSRS-6 cards auto-updated: **`7`**. Leak buckets (`loss > 10%`): `hangingMine: 1`, `isolatedPawns: 1`, `earlyOpeningLoss: 1`, `middlegameLoss: 1`.
    - **Bug caught:** Lichess NDJSON `analysis[]` uses **`ev.eval`** (not `ev.cp`) — fixed in both `bench-sf19-accuracy-and-asm.mjs` and `bench-motifs-and-personalization.mjs`.
+
+6. **Experimental R&D: Anomaly `blood v0.0.27` vs Node 22 JS** (`benchmarks/blood-rd/run-blood-bench.mjs`, Ticket `#11`)
+   - Task: `200,000` chess FEN piece-count + material-balance scans (`checksum = 5200100000`, `0` errors on both sides, `blood test` 1/1 passed).
+   - **`blood 0.0.27` native binary:** **`190.3 KiB`** binary (built in `1,564 ms`), **`37.03 ms` median** (`[35.17, 64.66]`, *includes ~2 ms subprocess spawn overhead*).
+   - **Node 22 V8 JS (in-process):** **`58.85 ms` median** (`[53.92, 80.20]`) → **`blood` was `1.59×` faster** on 5 alternating runs.
+   - *Caveats:* `wasm32-unknown-unknown` WASM comparison skipped because `wasm-ld` is not installed on this VM; pre-alpha language stays outside production bundle (see ADR 0006).
+
+7. **3-Way WASM Arena: `blood v0.0.27` vs `Rust` vs `chessops` JS** (`benchmarks/chess-kernel-arena/run-arena.mjs`)
+   - Task: Full FEN validation (`<=32` pcs, 1 king each) + 64-bit bitboard motif extraction across **312 real Lichess game plies**, `7` alternating runs × `20` rounds (`6,240` calls/run). **Parity: `0` mismatches on all 312 positions** (checksum `0x11e63071fe6dc3a`, `0` errors).
+   - **`chessops` JS (production baseline):** `150.58 ms` med (`[144.83, 174.27]`), `24.13 µs/pos`, **`6.9` games / 10 ms** (`1.00×`).
+   - **`blood v0.0.27` (`--opt z`):** `7,071 B` raw (`3,191 B` br), `92.91 ms` (`[89.42, 98.23]`), `14.89 µs/pos`, **`11.2` games / 10 ms** (`1.62×` vs JS).
+   - **`blood v0.0.27` (`--opt 3 --lto full`):** `13,338 B` raw (`4,234 B` br), `0.96 ms` init, **`63.49 ms`** (`[60.72, 65.26]`), `10.17 µs/pos`, **`16.4` games / 10 ms** (`2.37×` vs JS).
+   - **`Rust` (`opt-level=3 + lto=fat + simd128`):** **`6,030 B` raw (`2,210 B` br)**, `0.59 ms` init, **`57.62 ms`** (`[55.68, 58.98]`), `9.23 µs/pos`, **`18.0` games / 10 ms** (`2.61×` vs JS).
+   - *Next bold experiment:* Replace per-target `count_attackers_on` scan with a single-pass attack-map bitboard to target another `5×–10×` speedup; re-benchmark on each `blood` release (ADR 0006).
+
+

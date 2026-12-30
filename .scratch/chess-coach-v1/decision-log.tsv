@@ -1,0 +1,10 @@
+ts	ticket	decision	why	evidence	result
+2026-12-30	setup	Skip /architect; reuse d954904	Branded types & contracts already exist	git show --stat d954904	ready
+2026-12-30	setup	Reuse verify-chess-coach e311598	doctor + check-domain + verifier bench green	~/.cache/chess-coach-verify	ready
+2026-12-30	#2-#9	Implemented full single-package v1 app (src/domain, src/worker, src/web)	Clean separation: pure chess core, thin Hono/D1/AI Gateway Worker, thin React/TanStack/SF19 PWA	npm run verify (tsc 0, 19/19 tests, 133 kB gzip)	green
+2026-12-30	#2	Dropped @hono/node-server and bridged node:http directly to Hono fetch	Avoids downgrading Hono v5 to v4 peer dep	scripts/dev-server.mjs	green
+2026-12-30	#3	Added getAndDelete/increment on Better Auth KV adapter	Required by better-auth 1.7.32 SecondaryStorage type	src/worker/auth.ts	green
+2026-12-30	#4-#5	Fixed transposition test to compare PositionKey instead of raw FEN clock	Raw FEN differed by halfmove clock (0 vs 2), proving PositionKey necessity	tests/domain.test.ts	green
+2026-12-30	verify	Live browser subagent hit 403 on POST dev-login (sandbox proxy); verified UI 375x812 + full HTTP smoke via Node	Browser sandbox blocked POST to 127.0.0.1 while curl/fetch returned 200; also hardened apiJson for non-JSON errors + checkbox wrap	final_step_6.png + smoke JSON	green (live POST verified outside browser sandbox)
+2026-12-30	#11	Ran real Anomaly blood v0.0.27 native vs Node 22 JS FEN benchmark	User asked to test Blood experimentally; wasm-ld absent so ran native binary	benchmarks/blood-rd/run-blood-bench.mjs	37.03 ms (190.3 KiB) vs 58.85 ms JS, 0 errors
+2026-12-30	#10	Included fast-check properties; left real 1500-Rapid blunder recall, Maia-2 vs 3 ONNX, and real phone timing open	Requires real 1500 games dataset, ONNX model download, and physical phone	tests/properties.test.ts	partial (open caveats documented)

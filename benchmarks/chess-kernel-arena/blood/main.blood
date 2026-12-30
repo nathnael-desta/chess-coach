@@ -1,0 +1,372 @@
+namespace chess_kernel
+
+// Zero-heap-allocation 64-bit bitboard chess motif extractor.
+// Matches src/domain/motifs.ts bit-for-bit across all 312 real Lichess game plies.
+//
+// Packed 52-bit output (lossless in JS Number & i64):
+//   0..5   pieceCount (63 = invalid)
+//   6      inCheck
+//   7      hasBishopPair
+//   8      kingInCenter
+//   9      doubleAttackOnHighValue
+//   10..14 hangingOppCount
+//   15..19 hangingMineCount
+//   20..23 isolatedPawns
+//   24..27 passedPawns
+//   28..35 materialDelta + 128
+//   36..43 centerAttackBalance + 128
+//   44..51 openFilesMask
+
+@overflow(wrap)
+fn shl(x: u64, s: u64) -> u64 {
+    x << s
+}
+
+@overflow(wrap)
+fn shr(x: u64, s: u64) -> u64 {
+    x >> s
+}
+
+fn bit(sq: u64) -> u64 {
+    shl(1, sq)
+}
+
+fn popcount(x: u64) -> i64 {
+    let v = x
+    let c: i64 = 0
+    while v != 0 {
+        v = v & (v - 1)
+        c += 1
+    }
+    c
+}
+
+fn file_mask(f: u64) -> u64 {
+    shl(0x0101010101010101, f)
+}
+
+fn knight_attacks(sq: u64) -> u64 {
+    let f = (sq & 7).to_i64()
+    let r = (shr(sq, 3)).to_i64()
+    let mask: u64 = 0
+    if r + 2 <= 7 && f + 1 <= 7 { mask = mask | bit(((r + 2) * 8 + f + 1).to_u64()) }
+    if r + 2 <= 7 && f - 1 >= 0 { mask = mask | bit(((r + 2) * 8 + f - 1).to_u64()) }
+    if r - 2 >= 0 && f + 1 <= 7 { mask = mask | bit(((r - 2) * 8 + f + 1).to_u64()) }
+    if r - 2 >= 0 && f - 1 >= 0 { mask = mask | bit(((r - 2) * 8 + f - 1).to_u64()) }
+    if r + 1 <= 7 && f + 2 <= 7 { mask = mask | bit(((r + 1) * 8 + f + 2).to_u64()) }
+    if r + 1 <= 7 && f - 2 >= 0 { mask = mask | bit(((r + 1) * 8 + f - 2).to_u64()) }
+    if r - 1 >= 0 && f + 2 <= 7 { mask = mask | bit(((r - 1) * 8 + f + 2).to_u64()) }
+    if r - 1 >= 0 && f - 2 >= 0 { mask = mask | bit(((r - 1) * 8 + f - 2).to_u64()) }
+    mask
+}
+
+fn king_attacks(sq: u64) -> u64 {
+    let f = (sq & 7).to_i64()
+    let r = (shr(sq, 3)).to_i64()
+    let mask: u64 = 0
+    for dr in 0..3 {
+        for df in 0..3 {
+            let nr = r + dr.to_i64() - 1
+            let nf = f + df.to_i64() - 1
+            if (nr != r || nf != f) && nr >= 0 && nr <= 7 && nf >= 0 && nf <= 7 {
+                mask = mask | bit((nr * 8 + nf).to_u64())
+            }
+        }
+    }
+    mask
+}
+
+fn pawn_attacks_bb(sq: u64, is_white: bool) -> u64 {
+    let f = (sq & 7).to_i64()
+    let r = (shr(sq, 3)).to_i64()
+    let nr = if is_white { r + 1 } else { r - 1 }
+    if nr < 0 || nr > 7 {
+        return 0
+    }
+    let mask: u64 = 0
+    if f > 0 { mask = mask | bit((nr * 8 + f - 1).to_u64()) }
+    if f < 7 { mask = mask | bit((nr * 8 + f + 1).to_u64()) }
+    mask
+}
+
+fn ray_attacks(sq: u64, occ: u64, dr: i64, df: i64) -> u64 {
+    let r = (shr(sq, 3)).to_i64() + dr
+    let f = (sq & 7).to_i64() + df
+    let mask: u64 = 0
+    while r >= 0 && r <= 7 && f >= 0 && f <= 7 {
+        let b = bit((r * 8 + f).to_u64())
+        mask = mask | b
+        if (occ & b) != 0 {
+            break
+        }
+        r += dr
+        f += df
+    }
+    mask
+}
+
+fn bishop_attacks(sq: u64, occ: u64) -> u64 {
+    ray_attacks(sq, occ, 1, 1) | ray_attacks(sq, occ, 1, -1) | ray_attacks(sq, occ, -1, 1) | ray_attacks(sq, occ, -1, -1)
+}
+
+fn rook_attacks(sq: u64, occ: u64) -> u64 {
+    ray_attacks(sq, occ, 1, 0) | ray_attacks(sq, occ, -1, 0) | ray_attacks(sq, occ, 0, 1) | ray_attacks(sq, occ, 0, -1)
+}
+
+fn piece_value_at(sq: u64, wp: u64, wn: u64, wb: u64, wr: u64, wq: u64, bp: u64, bn: u64, bb: u64, br: u64, bq: u64) -> i64 {
+    let m = bit(sq)
+    if ((wp | bp) & m) != 0 { 1 }
+    else if ((wn | bn | wb | bb) & m) != 0 { 3 }
+    else if ((wr | br) & m) != 0 { 5 }
+    else if ((wq | bq) & m) != 0 { 9 }
+    else { 0 }
+}
+
+fn piece_attacks_at(
+    sq: u64,
+    occ: u64,
+    wp: u64, wn: u64, wb: u64, wr: u64, wq: u64, wk: u64,
+    bp: u64, bn: u64, bb: u64, br: u64, bq: u64, bk: u64,
+) -> u64 {
+    let m = bit(sq)
+    if (wp & m) != 0 { pawn_attacks_bb(sq, true) }
+    else if (bp & m) != 0 { pawn_attacks_bb(sq, false) }
+    else if ((wn | bn) & m) != 0 { knight_attacks(sq) }
+    else if ((wb | bb) & m) != 0 { bishop_attacks(sq, occ) }
+    else if ((wr | br) & m) != 0 { rook_attacks(sq, occ) }
+    else if ((wq | bq) & m) != 0 { bishop_attacks(sq, occ) | rook_attacks(sq, occ) }
+    else if ((wk | bk) & m) != 0 { king_attacks(sq) }
+    else { 0 }
+}
+
+fn count_attackers_on(
+    target: u64,
+    side_occ: u64,
+    occ: u64,
+    wp: u64, wn: u64, wb: u64, wr: u64, wq: u64, wk: u64,
+    bp: u64, bn: u64, bb: u64, br: u64, bq: u64, bk: u64,
+) -> i64 {
+    let tbit = bit(target)
+    let count: i64 = 0
+    let rem = side_occ
+    while rem != 0 {
+        let sq = rem.trailing_zeros()
+        rem = rem & (rem - 1)
+        let att = piece_attacks_at(sq, occ, wp, wn, wb, wr, wq, wk, bp, bn, bb, br, bq, bk)
+        if (att & tbit) != 0 {
+            count += 1
+        }
+    }
+    count
+}
+
+@export("analyze_fen_motifs")
+pub fn analyze_fen_motifs(fen: [u8]) -> i64 {
+    let wp: u64 = 0
+    let wn: u64 = 0
+    let wb: u64 = 0
+    let wr: u64 = 0
+    let wq: u64 = 0
+    let wk: u64 = 0
+    let bp: u64 = 0
+    let bn: u64 = 0
+    let bb: u64 = 0
+    let br: u64 = 0
+    let bq: u64 = 0
+    let bk: u64 = 0
+
+    let rank: i64 = 7
+    let file: i64 = 0
+    let idx: u64 = 0
+    let n = fen.len()
+    let white_to_move = true
+
+    while idx < n {
+        let ch = fen[idx]
+        idx += 1
+        if ch == 32 {
+            if idx < n && fen[idx] == 98 {
+                white_to_move = false
+            }
+            break
+        } else if ch == 47 {
+            rank -= 1
+            file = 0
+        } else if ch >= 49 && ch <= 56 {
+            file += (ch - 48).to_i64()
+        } else {
+            if rank < 0 || rank > 7 || file < 0 || file > 7 {
+                return 63
+            }
+            let b = bit((rank * 8 + file).to_u64())
+            if ch == 80 { wp = wp | b }
+            else if ch == 78 { wn = wn | b }
+            else if ch == 66 { wb = wb | b }
+            else if ch == 82 { wr = wr | b }
+            else if ch == 81 { wq = wq | b }
+            else if ch == 75 { wk = wk | b }
+            else if ch == 112 { bp = bp | b }
+            else if ch == 110 { bn = bn | b }
+            else if ch == 98 { bb = bb | b }
+            else if ch == 114 { br = br | b }
+            else if ch == 113 { bq = bq | b }
+            else if ch == 107 { bk = bk | b }
+            else { return 63 }
+            file += 1
+        }
+    }
+
+    let white_occ = wp | wn | wb | wr | wq | wk
+    let black_occ = bp | bn | bb | br | bq | bk
+    let occ = white_occ | black_occ
+    let piece_count = popcount(occ)
+    if piece_count == 0 || piece_count > 32 || popcount(wk) != 1 || popcount(bk) != 1 {
+        return 63
+    }
+
+    let my_occ = if white_to_move { white_occ } else { black_occ }
+    let opp_occ = if white_to_move { black_occ } else { white_occ }
+    let my_p = if white_to_move { wp } else { bp }
+    let opp_p = if white_to_move { bp } else { wp }
+    let my_b = if white_to_move { wb } else { bb }
+    let opp_b = if white_to_move { bb } else { wb }
+    let my_k = if white_to_move { wk } else { bk }
+    let opp_k = if white_to_move { bk } else { wk }
+    let opp_q = if white_to_move { bq } else { wq }
+    let opp_r = if white_to_move { br } else { wr }
+
+    let my_king_sq = my_k.trailing_zeros()
+    let in_check = count_attackers_on(my_king_sq, opp_occ, occ, wp, wn, wb, wr, wq, wk, bp, bn, bb, br, bq, bk) > 0
+
+    let hanging_opp: i64 = 0
+    let rem_o = opp_occ & (0xFFFFFFFFFFFFFFFF ^ opp_k)
+    while rem_o != 0 {
+        let sq = rem_o.trailing_zeros()
+        rem_o = rem_o & (rem_o - 1)
+        let att_m = count_attackers_on(sq, my_occ, occ, wp, wn, wb, wr, wq, wk, bp, bn, bb, br, bq, bk)
+        if att_m > 0 {
+            let def_o = count_attackers_on(sq, opp_occ, occ, wp, wn, wb, wr, wq, wk, bp, bn, bb, br, bq, bk)
+            if def_o == 0 {
+                hanging_opp += 1
+            }
+        }
+    }
+
+    let hanging_mine: i64 = 0
+    let rem_m = my_occ & (0xFFFFFFFFFFFFFFFF ^ my_k)
+    while rem_m != 0 {
+        let sq = rem_m.trailing_zeros()
+        rem_m = rem_m & (rem_m - 1)
+        let att_o = count_attackers_on(sq, opp_occ, occ, wp, wn, wb, wr, wq, wk, bp, bn, bb, br, bq, bk)
+        if att_o > 0 {
+            let def_m = count_attackers_on(sq, my_occ, occ, wp, wn, wb, wr, wq, wk, bp, bn, bb, br, bq, bk)
+            if def_m == 0 {
+                hanging_mine += 1
+            }
+        }
+    }
+
+    let has_bishop_pair = popcount(my_b) >= 2 && popcount(opp_b) < 2
+
+    let all_pawns = wp | bp
+    let open_files_mask: u64 = 0
+    for f in 0..8 {
+        if (file_mask(f) & all_pawns) == 0 {
+            open_files_mask = open_files_mask | bit(f)
+        }
+    }
+
+    let isolated: i64 = 0
+    let passed: i64 = 0
+    let rem_p = my_p
+    while rem_p != 0 {
+        let sq = rem_p.trailing_zeros()
+        rem_p = rem_p & (rem_p - 1)
+        let f = sq & 7
+        let r = shr(sq, 3)
+        let adj: u64 = 0
+        if f > 0 { adj = adj | file_mask(f - 1) }
+        if f < 7 { adj = adj | file_mask(f + 1) }
+        if (adj & my_p) == 0 {
+            isolated += 1
+        }
+        let span = adj | file_mask(f)
+        let block_cands = span & opp_p
+        let blocked = false
+        while block_cands != 0 {
+            let osq = block_cands.trailing_zeros()
+            block_cands = block_cands & (block_cands - 1)
+            let orank = shr(osq, 3)
+            if (white_to_move && orank > r) || (!white_to_move && orank < r) {
+                blocked = true
+                break
+            }
+        }
+        if !blocked {
+            passed += 1
+        }
+    }
+
+    let w_mat = popcount(wp) + (popcount(wn) + popcount(wb)) * 3 + popcount(wr) * 5 + popcount(wq) * 9
+    let b_mat = popcount(bp) + (popcount(bn) + popcount(bb)) * 3 + popcount(br) * 5 + popcount(bq) * 9
+    let mat_delta = if white_to_move { w_mat - b_mat } else { b_mat - w_mat }
+
+    let c0 = count_attackers_on(27, my_occ, occ, wp, wn, wb, wr, wq, wk, bp, bn, bb, br, bq, bk) - count_attackers_on(27, opp_occ, occ, wp, wn, wb, wr, wq, wk, bp, bn, bb, br, bq, bk)
+    let c1 = count_attackers_on(28, my_occ, occ, wp, wn, wb, wr, wq, wk, bp, bn, bb, br, bq, bk) - count_attackers_on(28, opp_occ, occ, wp, wn, wb, wr, wq, wk, bp, bn, bb, br, bq, bk)
+    let c2 = count_attackers_on(35, my_occ, occ, wp, wn, wb, wr, wq, wk, bp, bn, bb, br, bq, bk) - count_attackers_on(35, opp_occ, occ, wp, wn, wb, wr, wq, wk, bp, bn, bb, br, bq, bk)
+    let c3 = count_attackers_on(36, my_occ, occ, wp, wn, wb, wr, wq, wk, bp, bn, bb, br, bq, bk) - count_attackers_on(36, opp_occ, occ, wp, wn, wb, wr, wq, wk, bp, bn, bb, br, bq, bk)
+    let center_bal = c0 + c1 + c2 + c3
+
+    let kf = my_king_sq & 7
+    let king_center = kf >= 3 && kf <= 5
+
+    let fork_like = false
+    let rem_f = my_occ & (0xFFFFFFFFFFFFFFFF ^ my_k)
+    while rem_f != 0 {
+        let sq = rem_f.trailing_zeros()
+        rem_f = rem_f & (rem_f - 1)
+        let hits = piece_attacks_at(sq, occ, wp, wn, wb, wr, wq, wk, bp, bn, bb, br, bq, bk) & opp_occ
+        let valuable: i64 = 0
+        while hits != 0 {
+            let tsq = hits.trailing_zeros()
+            hits = hits & (hits - 1)
+            let tbit = bit(tsq)
+            let is_high = ((opp_k | opp_q | opp_r) & tbit) != 0
+            if is_high {
+                valuable += 1
+            } else {
+                let tv = piece_value_at(tsq, wp, wn, wb, wr, wq, bp, bn, bb, br, bq)
+                if tv >= 3 {
+                    let def_o = count_attackers_on(tsq, opp_occ, occ, wp, wn, wb, wr, wq, wk, bp, bn, bb, br, bq, bk)
+                    if def_o == 0 {
+                        valuable += 1
+                    }
+                }
+            }
+        }
+        if valuable >= 2 {
+            fork_like = true
+            break
+        }
+    }
+
+    let ho = if hanging_opp > 31 { 31 } else { hanging_opp }
+    let hm = if hanging_mine > 31 { 31 } else { hanging_mine }
+    let out: u64 = piece_count.to_u64()
+    if in_check { out = out | shl(1, 6) }
+    if has_bishop_pair { out = out | shl(1, 7) }
+    if king_center { out = out | shl(1, 8) }
+    if fork_like { out = out | shl(1, 9) }
+    out = out | shl(ho.to_u64(), 10)
+    out = out | shl(hm.to_u64(), 15)
+    out = out | shl(isolated.to_u64(), 20)
+    out = out | shl(passed.to_u64(), 24)
+    out = out | shl((mat_delta + 128).to_u64(), 28)
+    out = out | shl((center_bal + 128).to_u64(), 36)
+    out = out | shl(open_files_mask, 44)
+    out.to_i64()
+}
+
+pub fn main() -> u8 {
+    0
+}
