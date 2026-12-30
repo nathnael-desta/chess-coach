@@ -46,7 +46,7 @@ body {
   font-family: var(--font-sans);
   font-size: 15px;
   line-height: 1.5;
-  overflow-x: hidden;
+  overflow-x: clip;
   -webkit-font-smoothing: antialiased;
 }
 
@@ -223,7 +223,7 @@ body {
   .topbar {
     display: grid;
     grid-template-columns: 1fr auto 1fr;
-    margin: 0 -28px 34px;
+    margin: 0 -28px 20px;
     padding: 12px 28px;
   }
   .desktop-nav {
@@ -860,13 +860,13 @@ textarea {
 
 @media (min-width: 900px) {
   .review-grid {
-    grid-template-columns: 432px minmax(0, 1fr);
+    grid-template-columns: 396px minmax(0, 1fr);
     gap: 32px;
     align-items: start;
   }
   .board-col {
     position: sticky;
-    top: 82px;
+    top: 76px;
   }
 }
 
