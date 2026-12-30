@@ -9,6 +9,70 @@ function makeFakeLichess(overrides?: Partial<LichessAdapter>): LichessAdapter {
     async fetchStudyPgn() {
       return `[ChapterId "c1"]\n[ChapterName "Polish"]\n1. b4 g6 2. Bb2 Nf6 3. e3 Bg7 4. c4 { Clamp d5 } O-O *`;
     },
+    async fetchUserProfile(username) {
+      return {
+        username,
+        perfs: {
+          rapid: { games: 120, rating: 1515, prog: 12 },
+          blitz: { games: 80, rating: 1440, prog: -5 },
+          bullet: null,
+          classical: null,
+          puzzle: { games: 300, rating: 1710, prog: 8 },
+        },
+        counts: { all: 200, win: 102, loss: 88, draw: 10 },
+      };
+    },
+    async fetchUserActivity() {
+      return [
+        {
+          start: 1700000000000,
+          end: 1700086400000,
+          games: [{ perf: "rapid", win: 2, loss: 1, draw: 0, rpBefore: 1503, rpAfter: 1515 }],
+          puzzles: { win: 5, loss: 2, rpAfter: 1710 },
+          studiesCount: 1,
+        },
+      ];
+    },
+    async fetchUserStudiesList() {
+      return [
+        { id: "studyAB1", name: "Polish Opening Repertoire", createdAt: 1700000000000, updatedAt: 1700086400000 },
+        { id: "studyCD2", name: "QGD Solid Lines", createdAt: 1699000000000, updatedAt: 1700050000000 },
+      ];
+    },
+    async fetchUserGameSummaries() {
+      return [
+        {
+          id: "gm123456",
+          speed: "rapid",
+          perf: "rapid",
+          rated: true,
+          createdAt: 1700000000000,
+          playerColor: "white",
+          playerRating: 1510,
+          opponentName: "rival1500",
+          opponentRating: 1495,
+          result: "win",
+          openingName: "Polish Opening",
+          accuracy: 82.5,
+          hasAnalysis: true,
+        },
+      ];
+    },
+    async fetchGamesByIds() {
+      return [
+        {
+          id: "gm123456",
+          speed: "rapid",
+          createdAt: 1700000000000,
+          playerColor: "white",
+          playerRating: 1510,
+          openingName: "Polish Opening",
+          accuracy: 82.5,
+          pgn: `[Event "Rapid"]\n1. b4 g6 2. Bb2 Nf6 3. e3 Bg7 4. Nf3 O-O *`,
+          analysis: [{ eval: 5 }, { eval: 10 }, { eval: 15 }, { eval: 10 }, { eval: 8 }, { eval: 5 }, { eval: -30 }, { eval: 0 }],
+        },
+      ];
+    },
     async fetchUserGames() {
       return [
         {
@@ -222,5 +286,64 @@ describe("Hono API seam (real SQLite)", () => {
       body: JSON.stringify({ studyId: "abc12345", gameId: "gm1", dryRun: false }),
     });
     expect(liveWrite.status).toBe(403);
+  });
+
+  it("browses Lichess profile, activity, studies, and games with selective sync and Zen Mode masking", async () => {
+    const { app } = await setup();
+    const { token } = (await (
+      await app.request("/api/auth/dev-login", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ username: "eve", canWriteStudy: true }),
+      })
+    ).json()) as { token: string };
+    const hdr = { "Content-Type": "application/json", "x-session-token": token };
+
+    const profBefore = (await (await app.request("/api/lichess/profile", { headers: hdr })).json()) as {
+      perfs: { rapid: { rating: number | null } };
+    };
+    expect(profBefore.perfs.rapid.rating).toBe(1515);
+
+    await app.request("/api/settings", { method: "PATCH", headers: hdr, body: JSON.stringify({ zenMode: true }) });
+    const profZen = (await (await app.request("/api/lichess/profile", { headers: hdr })).json()) as {
+      zenMode: boolean;
+      perfs: { rapid: { rating: number | null } };
+    };
+    expect(profZen.zenMode).toBe(true);
+    expect(profZen.perfs.rapid.rating).toBeNull();
+
+    const actZen = (await (await app.request("/api/lichess/activity", { headers: hdr })).json()) as {
+      days: { games: { rpAfter: number | null }[] }[];
+    };
+    expect(actZen.days[0]?.games[0]?.rpAfter).toBeNull();
+
+    const studiesBefore = (await (await app.request("/api/lichess/studies", { headers: hdr })).json()) as {
+      studies: { id: string; imported: boolean }[];
+    };
+    expect(studiesBefore.studies[0]?.imported).toBe(false);
+    await app.request("/api/studies/import", {
+      method: "POST",
+      headers: hdr,
+      body: JSON.stringify({ studyId: "studyAB1", title: "Polish Opening Repertoire" }),
+    });
+    const studiesAfter = (await (await app.request("/api/lichess/studies", { headers: hdr })).json()) as {
+      studies: { id: string; imported: boolean }[];
+    };
+    expect(studiesAfter.studies.find((s) => s.id === "studyAB1")?.imported).toBe(true);
+
+    const gamesBefore = (await (await app.request("/api/lichess/games?perfType=rapid", { headers: hdr })).json()) as {
+      games: { id: string; synced: boolean }[];
+    };
+    expect(gamesBefore.games[0]?.synced).toBe(false);
+    const syncSel = await app.request("/api/games/sync-selected", {
+      method: "POST",
+      headers: hdr,
+      body: JSON.stringify({ gameIds: ["gm123456"] }),
+    });
+    expect(syncSel.status).toBe(200);
+    const gamesAfter = (await (await app.request("/api/lichess/games?perfType=rapid", { headers: hdr })).json()) as {
+      games: { id: string; synced: boolean }[];
+    };
+    expect(gamesAfter.games[0]?.synced).toBe(true);
   });
 });
