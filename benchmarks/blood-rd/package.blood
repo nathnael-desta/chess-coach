@@ -1,0 +1,5 @@
+Package {
+    name: "fen_bench"
+    version: "0.1.0"
+    entry: "fen_bench.main"
+}

@@ -1,8 +1,11 @@
 node_modules/
 dist/
+public/engine/
 .wrangler/
 .env
 .env.*
 !.env.example
 *.log
 tmp/
+.local-dev*
+*.sqlite

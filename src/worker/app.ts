@@ -1,0 +1,853 @@
+import { Hono } from "hono";
+import { getCookie, setCookie, deleteCookie } from "hono/cookie";
+import { z } from "zod";
+import {
+  asWhiteCp,
+  parseRepertoirePgn,
+  validateFen,
+} from "../domain/chess-boundary.js";
+import { findFirstDeviation, parseGamePlies, type RawLichessEval } from "../domain/deviation.js";
+import { assemblePacket, renderDeterministicNote } from "../domain/evidence.js";
+import { extractMotifs } from "../domain/motifs.js";
+import {
+  accumulateLeaks,
+  applyLiveGameFsrs,
+  emptyLeakBuckets,
+  inferRatingBand,
+  scorePriority,
+  type LeakBuckets,
+} from "../domain/personalization.js";
+import { buildGamebookChapterPgn } from "../domain/study-export.js";
+import type {
+  CoachingResult,
+  Deviation,
+  EngineAnalysis,
+  EvidencePacket,
+  HumanMoveStats,
+  PositionKey,
+  SanMove,
+  StudyAnnotation,
+} from "../domain/types.js";
+import type { Card } from "ts-fsrs";
+import { generateGroundedCoaching } from "./ai.js";
+import {
+  createAuthForRequest,
+  createPlayerSession,
+  deleteSession,
+  resolveSession,
+  type PlayerSession,
+} from "./auth.js";
+import { ensureSchema } from "./db.js";
+import type { AppConfig, KvLike, SqlStore, WorkersAiBinding } from "./env.js";
+import type { LichessAdapter } from "./lichess.js";
+
+const SESSION_COOKIE = "chess_coach_session";
+
+export interface AppDeps {
+  readonly store: SqlStore;
+  readonly config: AppConfig;
+  readonly lichess: LichessAdapter;
+  readonly ai?: WorkersAiBinding;
+  readonly kv?: KvLike;
+  readonly fetchImpl?: typeof fetch;
+}
+
+const DevLoginSchema = z.object({
+  username: z.string().min(2).max(40).regex(/^[a-zA-Z0-9_-]+$/),
+  canWriteStudy: z.boolean().default(true),
+});
+
+const ImportStudySchema = z.object({
+  studyId: z.string().min(1).max(64),
+  title: z.string().min(1).max(120).optional(),
+  pgn: z.string().min(1).optional(),
+});
+
+const SyncGamesSchema = z.object({
+  username: z.string().min(2).max(40).optional(),
+  max: z.number().int().min(1).max(50).default(10),
+  /** Client-supplied pre-parsed games for bulk 20+ imports to avoid Workers Free 10 ms CPU cap. */
+  games: z
+    .array(
+      z.object({
+        id: z.string().min(1).max(32),
+        speed: z.string().default("rapid"),
+        createdAt: z.number().default(() => Date.now()),
+        pgn: z.string().min(1),
+        playerColor: z.enum(["white", "black"]),
+        playerRating: z.number().nullable().default(null),
+        openingName: z.string().nullable().default(null),
+        accuracy: z.number().nullable().default(null),
+        analysis: z
+          .array(
+            z.object({
+              eval: z.number().optional(),
+              cp: z.number().optional(),
+              mate: z.number().optional(),
+            }),
+          )
+          .default([]),
+      }),
+    )
+    .optional(),
+});
+
+const EngineAnalysisSchema = z.object({
+  pass: z.union([z.literal(1), z.literal(2)]),
+  depth: z.number().int().min(1).max(40),
+  fen: z.string().min(1),
+  lines: z.array(
+    z.object({
+      id: z.string().min(1),
+      pvSan: z.array(z.string()),
+      score: z.discriminatedUnion("kind", [
+        z.object({ kind: z.literal("cp"), whiteCp: z.number() }),
+        z.object({
+          kind: z.literal("mate"),
+          mateIn: z.number().int().positive(),
+          whiteSign: z.union([z.literal(1), z.literal(-1)]),
+        }),
+      ]),
+    }),
+  ),
+  winPctLoss: z.number().min(0).max(100),
+});
+
+const CoachRequestSchema = z.object({
+  gameId: z.string().min(1),
+  question: z.string().max(400).nullable().default(null),
+  byoGoogleApiKey: z.string().min(10).nullable().default(null),
+});
+
+const WritebackSchema = z.object({
+  studyId: z.string().regex(/^[a-zA-Z0-9]{6,16}$/),
+  gameId: z.string().min(1),
+  dryRun: z.boolean().default(true),
+  chapterName: z.string().min(1).max(80).optional(),
+  mode: z.enum(["in_place", "import_new"]).default("in_place"),
+  chapterId: z.string().min(1).max(32).optional(),
+});
+
+async function loadRepertoireMap(
+  store: SqlStore,
+  playerId: string,
+): Promise<Map<PositionKey, StudyAnnotation>> {
+  const rows = await store.all<{
+    study_id: string;
+    position_key: string;
+    chapter_id: string;
+    chapter_name: string;
+    expected_san: string;
+    notes_json: string;
+    shapes_json: string;
+    nags_json: string;
+  }>(
+    `SELECT study_id, position_key, chapter_id, chapter_name, expected_san, notes_json, shapes_json, nags_json
+     FROM repertoire_nodes WHERE player_id = ?`,
+    [playerId],
+  );
+  const map = new Map<PositionKey, StudyAnnotation>();
+  for (const r of rows.results) {
+    map.set(r.position_key as PositionKey, {
+      studyId: r.study_id,
+      chapterId: r.chapter_id,
+      chapterName: r.chapter_name,
+      expectedSan: r.expected_san as SanMove,
+      notesVerbatim: JSON.parse(r.notes_json) as string[],
+      shapes: JSON.parse(r.shapes_json) as string[],
+      nags: JSON.parse(r.nags_json) as number[],
+    });
+  }
+  return map;
+}
+
+export function createApp(deps: AppDeps) {
+  let schemaReady: Promise<void> | null = null;
+  const ready = () => {
+    if (!schemaReady) schemaReady = ensureSchema(deps.store);
+    return schemaReady;
+  };
+
+  type Variables = {
+    player: PlayerSession | null;
+    auth: ReturnType<typeof createAuthForRequest>;
+  };
+
+  const app = new Hono<{ Variables: Variables }>().basePath("/api");
+
+  app.use("*", async (c, next) => {
+    await ready();
+    const auth = createAuthForRequest({ config: deps.config, kv: deps.kv });
+    c.set("auth", auth);
+    const cookieToken = getCookie(c, SESSION_COOKIE) ?? null;
+    const headerToken = c.req.header("x-session-token") ?? null;
+    const player = await resolveSession(deps.store, headerToken ?? cookieToken);
+    c.set("player", player);
+    await next();
+  });
+
+  app.get("/health", (c) =>
+    c.json({
+      ok: true,
+      service: "chess-coach",
+      env: deps.config.APP_ENV,
+      aiDefault: deps.ai ? "cloudflare_workers_ai" : "deterministic_template",
+      devAuthEnabled: deps.config.DEV_AUTH_BYPASS === "true" && deps.config.APP_ENV !== "production",
+    }),
+  );
+
+  app.get("/auth/me", (c) => {
+    const player = c.get("player");
+    if (!player) return c.json({ signedIn: false as const, player: null });
+    return c.json({
+      signedIn: true as const,
+      player: {
+        id: player.playerId,
+        lichessUsername: player.lichessUsername,
+        canWriteStudy: player.canWriteStudy,
+        zenMode: player.zenMode,
+        inferredElo: player.zenMode ? null : player.inferredElo,
+        hasInferredBand: player.inferredElo !== null,
+      },
+    });
+  });
+
+  app.post("/auth/dev-login", async (c) => {
+    if (deps.config.DEV_AUTH_BYPASS !== "true" || deps.config.APP_ENV === "production") {
+      return c.json({ error: "Dev login is disabled outside local development/testing." }, 403);
+    }
+    const parsed = DevLoginSchema.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) return c.json({ error: "Invalid username payload" }, 400);
+    const { token, session } = await createPlayerSession({
+      store: deps.store,
+      lichessUsername: parsed.data.username,
+      accessToken: null,
+      canWriteStudy: parsed.data.canWriteStudy,
+    });
+    setCookie(c, SESSION_COOKIE, token, {
+      httpOnly: true,
+      sameSite: "Lax",
+      path: "/",
+      maxAge: 60 * 60 * 24 * 30,
+    });
+    return c.json({
+      ok: true,
+      token,
+      player: {
+        id: session.playerId,
+        lichessUsername: session.lichessUsername,
+        canWriteStudy: session.canWriteStudy,
+        zenMode: session.zenMode,
+        inferredElo: session.inferredElo,
+      },
+    });
+  });
+
+  app.post("/auth/logout", async (c) => {
+    const token = c.req.header("x-session-token") ?? getCookie(c, SESSION_COOKIE);
+    if (token) await deleteSession(deps.store, token);
+    deleteCookie(c, SESSION_COOKIE, { path: "/" });
+    return c.json({ ok: true });
+  });
+
+  app.patch("/settings", async (c) => {
+    const player = c.get("player");
+    if (!player) return c.json({ error: "Sign in required" }, 401);
+    const parsed = z.object({ zenMode: z.boolean() }).safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) return c.json({ error: "Invalid settings" }, 400);
+    await deps.store.run(`UPDATE players SET zen_mode = ? WHERE id = ?`, [
+      parsed.data.zenMode ? 1 : 0,
+      player.playerId,
+    ]);
+    return c.json({ ok: true, zenMode: parsed.data.zenMode });
+  });
+
+  app.get("/studies", async (c) => {
+    const player = c.get("player");
+    if (!player) return c.json({ error: "Sign in required" }, 401);
+    const rows = await deps.store.all<{
+      study_id: string;
+      title: string;
+      chapter_count: number;
+      skipped_invalid: number;
+      synced_at: number;
+    }>(
+      `SELECT study_id, title, chapter_count, skipped_invalid, synced_at
+       FROM studies WHERE player_id = ? ORDER BY synced_at DESC`,
+      [player.playerId],
+    );
+    return c.json({ studies: rows.results });
+  });
+
+  app.post("/studies/import", async (c) => {
+    const player = c.get("player");
+    if (!player) return c.json({ error: "Sign in required" }, 401);
+    const parsed = ImportStudySchema.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) return c.json({ error: "Invalid study import payload" }, 400);
+
+    let pgn = parsed.data.pgn;
+    if (!pgn) {
+      try {
+        pgn = await deps.lichess.fetchStudyPgn(parsed.data.studyId, player.accessToken);
+      } catch (err) {
+        return c.json({ error: err instanceof Error ? err.message : "Failed to fetch Study" }, 502);
+      }
+    }
+
+    const rep = parseRepertoirePgn(pgn, parsed.data.studyId);
+    const now = Date.now();
+    await deps.store.run(
+      `DELETE FROM repertoire_nodes WHERE player_id = ? AND study_id = ?`,
+      [player.playerId, parsed.data.studyId],
+    );
+
+    for (const [positionKey, ann] of rep.nodes.entries()) {
+      await deps.store.run(
+        `INSERT INTO repertoire_nodes
+         (player_id, study_id, position_key, chapter_id, chapter_name, expected_san, notes_json, shapes_json, nags_json)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          player.playerId,
+          parsed.data.studyId,
+          positionKey,
+          ann.chapterId,
+          ann.chapterName,
+          ann.expectedSan,
+          JSON.stringify(ann.notesVerbatim),
+          JSON.stringify(ann.shapes),
+          JSON.stringify(ann.nags),
+        ],
+      );
+    }
+
+    const title = parsed.data.title ?? rep.chapters[0]?.chapterName ?? `Study ${parsed.data.studyId}`;
+    await deps.store.run(
+      `INSERT INTO studies (id, player_id, study_id, title, chapter_count, skipped_invalid, synced_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(player_id, study_id) DO UPDATE SET
+         title = excluded.title,
+         chapter_count = excluded.chapter_count,
+         skipped_invalid = excluded.skipped_invalid,
+         synced_at = excluded.synced_at`,
+      [
+        `${player.playerId}:${parsed.data.studyId}`,
+        player.playerId,
+        parsed.data.studyId,
+        title,
+        rep.chapters.length,
+        rep.skippedInvalid,
+        now,
+      ],
+    );
+
+    return c.json({
+      ok: true,
+      studyId: parsed.data.studyId,
+      title,
+      chapterCount: rep.chapters.length,
+      nodeCount: rep.nodes.size,
+      skippedInvalid: rep.skippedInvalid,
+    });
+  });
+
+  app.post("/games/sync", async (c) => {
+    const player = c.get("player");
+    if (!player) return c.json({ error: "Sign in required" }, 401);
+    const parsed = SyncGamesSchema.safeParse(await c.req.json().catch(() => ({})));
+    if (!parsed.success) return c.json({ error: "Invalid sync payload" }, 400);
+
+    const fetched = parsed.data.games
+      ? parsed.data.games
+      : await deps.lichess
+          .fetchUserGames({
+            username: parsed.data.username ?? player.lichessUsername,
+            max: parsed.data.max,
+            token: player.accessToken,
+          })
+          .catch((err) => {
+            throw err;
+          });
+
+    const repMap = await loadRepertoireMap(deps.store, player.playerId);
+    const ratings: number[] = [];
+    let syncedCount = 0;
+    let fsrsRecorded = 0;
+
+    for (const g of fetched) {
+      if (g.playerRating) ratings.push(g.playerRating);
+      const plies = parseGamePlies({ pgn: g.pgn, analysis: g.analysis });
+      const deviation = findFirstDeviation({
+        moves: plies,
+        repertoire: repMap,
+        playerColor: g.playerColor,
+      });
+
+      await deps.store.run(
+        `INSERT INTO games
+         (id, player_id, lichess_game_id, player_color, player_rating, speed, played_at, pgn, analysis_json, opening_name, accuracy, deviation_json)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(player_id, lichess_game_id) DO UPDATE SET
+           analysis_json = excluded.analysis_json,
+           accuracy = excluded.accuracy,
+           deviation_json = excluded.deviation_json`,
+        [
+          `${player.playerId}:${g.id}`,
+          player.playerId,
+          g.id,
+          g.playerColor,
+          g.playerRating,
+          g.speed,
+          g.createdAt,
+          g.pgn,
+          JSON.stringify(g.analysis),
+          g.openingName,
+          g.accuracy,
+          JSON.stringify(deviation),
+        ],
+      );
+
+      // Idempotent FSRS-6 auto-credit for remembered moves & player deviations.
+      const now = new Date();
+      for (const m of plies) {
+        if (m.mover !== g.playerColor) continue;
+        const ann = repMap.get(m.positionKey);
+        if (!ann) continue;
+        const seen = await deps.store.first<{ grade: string }>(
+          `SELECT grade FROM game_review_events WHERE player_id = ? AND lichess_game_id = ? AND position_key = ?`,
+          [player.playerId, g.id, m.positionKey],
+        );
+        if (seen) continue;
+        const prevCardRow = await deps.store.first<{ card_json: string }>(
+          `SELECT card_json FROM fsrs_reviews WHERE player_id = ? AND position_key = ?`,
+          [player.playerId, m.positionKey],
+        );
+        const existingCard = prevCardRow ? (JSON.parse(prevCardRow.card_json) as Card) : null;
+        const matchedExpected = m.san === ann.expectedSan;
+        const update = applyLiveGameFsrs({
+          existingCard,
+          positionKey: m.positionKey,
+          matchedExpected,
+          now,
+        });
+        await deps.store.run(
+          `INSERT INTO fsrs_reviews (player_id, position_key, card_json, last_game_id, updated_at)
+           VALUES (?, ?, ?, ?, ?)
+           ON CONFLICT(player_id, position_key) DO UPDATE SET
+             card_json = excluded.card_json,
+             last_game_id = excluded.last_game_id,
+             updated_at = excluded.updated_at`,
+          [player.playerId, m.positionKey, JSON.stringify(update.card), g.id, now.getTime()],
+        );
+        await deps.store.run(
+          `INSERT INTO game_review_events (player_id, lichess_game_id, position_key, grade, recorded_at)
+           VALUES (?, ?, ?, ?, ?)`,
+          [player.playerId, g.id, m.positionKey, update.grade, now.getTime()],
+        );
+        fsrsRecorded++;
+        if (!matchedExpected) break;
+      }
+
+      // Accumulate leak buckets for this game.
+      const significant = plies
+        .filter((m) => m.mover === g.playerColor && m.winPctLoss >= 10)
+        .map((m) => ({
+          ply: m.ply,
+          winPctLoss: m.winPctLoss,
+          motifs: extractMotifs(m.fenBefore),
+        }));
+      const buckets = accumulateLeaks(emptyLeakBuckets(), deviation, significant);
+      const devPlyLoss =
+        deviation.kind === "none" ? 0 : (plies[deviation.ply - 1]?.winPctLoss ?? 0);
+      const priority = scorePriority({
+        reachProb: deviation.kind === "none" ? 0 : 0.1,
+        winPctLoss: devPlyLoss,
+        timesFaced: 1,
+      });
+      await deps.store.run(
+        `INSERT INTO leak_summaries (player_id, lichess_game_id, buckets_json, priority_score, updated_at)
+         VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT(player_id, lichess_game_id) DO UPDATE SET
+           buckets_json = excluded.buckets_json,
+           priority_score = excluded.priority_score,
+           updated_at = excluded.updated_at`,
+        [player.playerId, g.id, JSON.stringify(buckets), priority, Date.now()],
+      );
+
+      // Build initial Layer 1 Evidence Packet if Deviation exists (no LLM needed).
+      if (deviation.kind !== "none") {
+        const targetPly = plies[deviation.ply - 1];
+        if (targetPly) {
+          const fallbackEngine: EngineAnalysis = {
+            pass: 1,
+            depth: 0,
+            lines: [],
+            winPctLoss: targetPly.winPctLoss,
+          };
+          const packet = assemblePacket({
+            fen: targetPly.fenBefore,
+            sideToMove: targetPly.mover,
+            repertoireMatch: deviation.expected,
+            deviation,
+            engine: fallbackEngine,
+            humanStats: { kind: "none" },
+          });
+          await deps.store.run(
+            `INSERT INTO evidence_packets (player_id, lichess_game_id, packet_json, updated_at)
+             VALUES (?, ?, ?, ?)
+             ON CONFLICT(player_id, lichess_game_id) DO UPDATE SET
+               packet_json = excluded.packet_json,
+               updated_at = excluded.updated_at`,
+            [player.playerId, g.id, JSON.stringify(packet), Date.now()],
+          );
+        }
+      }
+      syncedCount++;
+    }
+
+    const existingRatings = await deps.store.all<{ player_rating: number | null }>(
+      `SELECT player_rating FROM games WHERE player_id = ? AND player_rating IS NOT NULL ORDER BY played_at DESC LIMIT 30`,
+      [player.playerId],
+    );
+    const inferredElo = inferRatingBand(
+      existingRatings.results.map((r) => r.player_rating ?? 0).concat(ratings),
+    );
+    if (inferredElo !== null) {
+      await deps.store.run(`UPDATE players SET inferred_elo = ? WHERE id = ?`, [
+        inferredElo,
+        player.playerId,
+      ]);
+    }
+
+    return c.json({ ok: true, syncedCount, fsrsRecorded, inferredElo: player.zenMode ? null : inferredElo });
+  });
+
+  app.get("/games", async (c) => {
+    const player = c.get("player");
+    if (!player) return c.json({ error: "Sign in required" }, 401);
+    const rows = await deps.store.all<{
+      lichess_game_id: string;
+      player_color: string;
+      player_rating: number | null;
+      speed: string;
+      played_at: number;
+      opening_name: string | null;
+      accuracy: number | null;
+      deviation_json: string;
+    }>(
+      `SELECT lichess_game_id, player_color, player_rating, speed, played_at, opening_name, accuracy, deviation_json
+       FROM games WHERE player_id = ? ORDER BY played_at DESC LIMIT 50`,
+      [player.playerId],
+    );
+    return c.json({
+      games: rows.results.map((g) => ({
+        id: g.lichess_game_id,
+        playerColor: g.player_color,
+        playerRating: player.zenMode ? null : g.player_rating,
+        speed: g.speed,
+        playedAt: g.played_at,
+        openingName: g.opening_name,
+        accuracy: g.accuracy,
+        deviation: JSON.parse(g.deviation_json) as Deviation,
+      })),
+    });
+  });
+
+  app.get("/games/:id", async (c) => {
+    const player = c.get("player");
+    if (!player) return c.json({ error: "Sign in required" }, 401);
+    const gameId = c.req.param("id");
+    const row = await deps.store.first<{
+      lichess_game_id: string;
+      player_color: string;
+      player_rating: number | null;
+      speed: string;
+      played_at: number;
+      pgn: string;
+      analysis_json: string;
+      opening_name: string | null;
+      accuracy: number | null;
+      deviation_json: string;
+    }>(
+      `SELECT lichess_game_id, player_color, player_rating, speed, played_at, pgn, analysis_json, opening_name, accuracy, deviation_json
+       FROM games WHERE player_id = ? AND lichess_game_id = ?`,
+      [player.playerId, gameId],
+    );
+    if (!row) return c.json({ error: "Game not found" }, 404);
+
+    const packetRow = await deps.store.first<{ packet_json: string }>(
+      `SELECT packet_json FROM evidence_packets WHERE player_id = ? AND lichess_game_id = ?`,
+      [player.playerId, gameId],
+    );
+    const notesRows = await deps.store.all<{
+      id: string;
+      question: string | null;
+      result_json: string;
+      created_at: number;
+    }>(
+      `SELECT id, question, result_json, created_at FROM coaching_notes
+       WHERE player_id = ? AND lichess_game_id = ? ORDER BY created_at ASC`,
+      [player.playerId, gameId],
+    );
+
+    const plies = parseGamePlies({
+      pgn: row.pgn,
+      analysis: JSON.parse(row.analysis_json) as RawLichessEval[],
+    });
+    const packet = packetRow ? (JSON.parse(packetRow.packet_json) as EvidencePacket) : null;
+
+    return c.json({
+      game: {
+        id: row.lichess_game_id,
+        playerColor: row.player_color,
+        playerRating: player.zenMode ? null : row.player_rating,
+        speed: row.speed,
+        playedAt: row.played_at,
+        openingName: row.opening_name,
+        accuracy: row.accuracy,
+        deviation: JSON.parse(row.deviation_json) as Deviation,
+        pgn: row.pgn,
+        plies,
+      },
+      evidencePacket: packet,
+      deterministicNote: packet ? renderDeterministicNote(packet) : null,
+      coachingNotes: notesRows.results.map((n) => ({
+        id: n.id,
+        question: n.question,
+        result: JSON.parse(n.result_json) as CoachingResult,
+        createdAt: n.created_at,
+      })),
+    });
+  });
+
+  app.post("/games/:id/evidence", async (c) => {
+    const player = c.get("player");
+    if (!player) return c.json({ error: "Sign in required" }, 401);
+    const gameId = c.req.param("id");
+    const parsed = EngineAnalysisSchema.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) return c.json({ error: "Invalid engine analysis payload" }, 400);
+
+    const validatedFen = validateFen(parsed.data.fen);
+    if (typeof validatedFen !== "string") {
+      return c.json({ error: validatedFen.error }, 400);
+    }
+
+    const gameRow = await deps.store.first<{ deviation_json: string; player_color: string }>(
+      `SELECT deviation_json, player_color FROM games WHERE player_id = ? AND lichess_game_id = ?`,
+      [player.playerId, gameId],
+    );
+    if (!gameRow) return c.json({ error: "Game not found" }, 404);
+
+    const deviation = JSON.parse(gameRow.deviation_json) as Deviation;
+    let humanStats: HumanMoveStats = { kind: "none" };
+    if (player.accessToken) {
+      const band = player.inferredElo ?? 1600;
+      const bucket = Math.max(400, Math.min(2500, Math.round(band / 200) * 200));
+      humanStats = await deps.lichess.fetchExplorerStats({
+        fen: validatedFen,
+        ratings: [bucket],
+        speeds: ["rapid", "blitz", "classical"],
+        token: player.accessToken,
+      });
+    }
+
+    const packet = assemblePacket({
+      fen: validatedFen,
+      sideToMove: validatedFen.split(" ")[1] === "b" ? "black" : "white",
+      repertoireMatch: deviation.kind === "none" ? null : deviation.expected,
+      deviation,
+      engine: {
+        pass: parsed.data.pass,
+        depth: parsed.data.depth,
+        lines: parsed.data.lines.map((l) => ({
+          id: l.id,
+          pvSan: l.pvSan as SanMove[],
+          score:
+            l.score.kind === "cp"
+              ? { kind: "cp" as const, whiteCp: asWhiteCp(l.score.whiteCp) }
+              : l.score,
+        })),
+        winPctLoss: parsed.data.winPctLoss,
+      },
+      humanStats,
+    });
+
+    await deps.store.run(
+      `INSERT INTO evidence_packets (player_id, lichess_game_id, packet_json, updated_at)
+       VALUES (?, ?, ?, ?)
+       ON CONFLICT(player_id, lichess_game_id) DO UPDATE SET
+         packet_json = excluded.packet_json,
+         updated_at = excluded.updated_at`,
+      [player.playerId, gameId, JSON.stringify(packet), Date.now()],
+    );
+
+    return c.json({
+      ok: true,
+      evidencePacket: packet,
+      deterministicNote: renderDeterministicNote(packet),
+    });
+  });
+
+  app.post("/coach", async (c) => {
+    const player = c.get("player");
+    if (!player) return c.json({ error: "Sign in required" }, 401);
+    const parsed = CoachRequestSchema.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) return c.json({ error: "Invalid coach request" }, 400);
+
+    const packetRow = await deps.store.first<{ packet_json: string }>(
+      `SELECT packet_json FROM evidence_packets WHERE player_id = ? AND lichess_game_id = ?`,
+      [player.playerId, parsed.data.gameId],
+    );
+    if (!packetRow) return c.json({ error: "Evidence Packet not found; analyze or sync game first" }, 404);
+
+    const packet = JSON.parse(packetRow.packet_json) as EvidencePacket;
+    const result = await generateGroundedCoaching({
+      packet,
+      question: parsed.data.question,
+      config: deps.config,
+      ai: deps.ai,
+      byoGoogleApiKey: parsed.data.byoGoogleApiKey,
+      fetchImpl: deps.fetchImpl,
+    });
+
+    const id = crypto.randomUUID();
+    await deps.store.run(
+      `INSERT INTO coaching_notes (id, player_id, lichess_game_id, question, result_json, created_at)
+       VALUES (?, ?, ?, ?, ?, ?)`,
+      [id, player.playerId, parsed.data.gameId, parsed.data.question, JSON.stringify(result), Date.now()],
+    );
+
+    return c.json({ id, result, evidencePacket: packet });
+  });
+
+  app.get("/leaks", async (c) => {
+    const player = c.get("player");
+    if (!player) return c.json({ error: "Sign in required" }, 401);
+    const rows = await deps.store.all<{
+      lichess_game_id: string;
+      buckets_json: string;
+      priority_score: number;
+    }>(
+      `SELECT lichess_game_id, buckets_json, priority_score
+       FROM leak_summaries WHERE player_id = ? ORDER BY priority_score DESC`,
+      [player.playerId],
+    );
+    const totals = emptyLeakBuckets();
+    const sum: Record<keyof LeakBuckets, number> = { ...totals };
+    for (const r of rows.results) {
+      const b = JSON.parse(r.buckets_json) as LeakBuckets;
+      for (const k of Object.keys(sum) as (keyof LeakBuckets)[]) {
+        sum[k] += b[k];
+      }
+    }
+    const fsrsCount = await deps.store.first<{ c: number }>(
+      `SELECT COUNT(*) as c FROM fsrs_reviews WHERE player_id = ?`,
+      [player.playerId],
+    );
+    return c.json({
+      inferredElo: player.zenMode ? null : player.inferredElo,
+      zenMode: player.zenMode,
+      totals: sum,
+      fsrsCardsTracked: fsrsCount?.c ?? 0,
+      topGames: rows.results.slice(0, 10).map((r) => ({
+        gameId: r.lichess_game_id,
+        priorityScore: r.priority_score,
+      })),
+    });
+  });
+
+  app.post("/study/writeback", async (c) => {
+    const player = c.get("player");
+    if (!player) return c.json({ error: "Sign in required" }, 401);
+    const parsed = WritebackSchema.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) return c.json({ error: "Invalid write-back payload" }, 400);
+
+    const gameRow = await deps.store.first<{ pgn: string; opening_name: string | null; analysis_json: string }>(
+      `SELECT pgn, opening_name, analysis_json FROM games WHERE player_id = ? AND lichess_game_id = ?`,
+      [player.playerId, parsed.data.gameId],
+    );
+    if (!gameRow) return c.json({ error: "Game not found" }, 404);
+
+    const noteRow = await deps.store.first<{ result_json: string }>(
+      `SELECT result_json FROM coaching_notes WHERE player_id = ? AND lichess_game_id = ? ORDER BY created_at DESC LIMIT 1`,
+      [player.playerId, parsed.data.gameId],
+    );
+    const packetRow = await deps.store.first<{ packet_json: string }>(
+      `SELECT packet_json FROM evidence_packets WHERE player_id = ? AND lichess_game_id = ?`,
+      [player.playerId, parsed.data.gameId],
+    );
+
+    const plies = parseGamePlies({
+      pgn: gameRow.pgn,
+      analysis: JSON.parse(gameRow.analysis_json) as RawLichessEval[],
+    });
+    const packet = packetRow ? (JSON.parse(packetRow.packet_json) as EvidencePacket) : null;
+    const noteText = noteRow
+      ? (JSON.parse(noteRow.result_json) as CoachingResult).text
+      : packet
+        ? renderDeterministicNote(packet)
+        : "Reviewed in Chess Coach";
+    const devPly = packet && packet.deviation.kind !== "none" ? packet.deviation.ply : null;
+
+    const pgn = buildGamebookChapterPgn({
+      event: parsed.data.chapterName ?? `Coach: ${gameRow.opening_name ?? parsed.data.gameId}`,
+      white: "White",
+      black: "Black",
+      moves: plies.map((m) => ({
+        san: m.san,
+        comment: devPly === m.ply ? noteText : undefined,
+        shapes: devPly === m.ply && packet?.repertoireMatch ? packet.repertoireMatch.shapes : undefined,
+        nags: devPly === m.ply && packet?.repertoireMatch ? packet.repertoireMatch.nags : undefined,
+      })),
+    });
+
+    if (parsed.data.dryRun) {
+      return c.json({ ok: true, dryRun: true, pgn, readOnlyCopyOnly: !player.canWriteStudy });
+    }
+    if (!player.canWriteStudy || !player.accessToken) {
+      return c.json(
+        {
+          ok: false,
+          error: "Read-only Lichess session (missing study:write). Copy the PGN instead.",
+          pgn,
+        },
+        403,
+      );
+    }
+
+    const slotRow = await deps.store.first<{ chapter_id: string }>(
+      `SELECT chapter_id FROM writeback_slots WHERE player_id = ? AND study_id = ?`,
+      [player.playerId, parsed.data.studyId],
+    );
+    const targetChapterId = parsed.data.chapterId ?? slotRow?.chapter_id;
+
+    if (parsed.data.mode === "in_place" && targetChapterId) {
+      const check = await deps.lichess.updateStudyChapterMoves({
+        studyId: parsed.data.studyId,
+        chapterId: targetChapterId,
+        pgn,
+        token: player.accessToken,
+      });
+      if (!check.ok) return c.json({ ok: false, error: check.error, chapterOverflow: check.chapterOverflow, pgn }, 502);
+      await deps.store.run(
+        `INSERT INTO writeback_slots (player_id, study_id, chapter_id, updated_at)
+         VALUES (?, ?, ?, ?)
+         ON CONFLICT(player_id, study_id) DO UPDATE SET chapter_id = excluded.chapter_id, updated_at = excluded.updated_at`,
+        [player.playerId, parsed.data.studyId, targetChapterId, Date.now()],
+      );
+      return c.json({ ok: true, dryRun: false, mode: "in_place", chapterId: targetChapterId, pgn });
+    }
+
+    const check = await deps.lichess.importStudyChapter({
+      studyId: parsed.data.studyId,
+      pgn,
+      name: parsed.data.chapterName ?? `Coach ${parsed.data.gameId}`,
+      token: player.accessToken,
+    });
+    if (!check.ok) return c.json({ ok: false, error: check.error, chapterOverflow: check.chapterOverflow, pgn }, 502);
+    return c.json({ ok: true, dryRun: false, mode: "import_new", pgn });
+  });
+
+  return app;
+}
+
+export type AppType = ReturnType<typeof createApp>;

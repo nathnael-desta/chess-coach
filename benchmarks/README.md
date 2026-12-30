@@ -56,3 +56,10 @@ node bench-motifs-and-personalization.mjs
    - Full personalization pass (5 games: parse PGN + 4-field legal-EP transposition DAG + `P_reach × ΔWin%` + silent rating-band inference + FSRS-6 live auto-credit + leak buckets): **`28.43 ms` total (`5.69 ms/game` avg vs. `10 ms` Workers Free CPU cap)** → run single-game sync on Worker or batch imports client-side/queued!
    - Transposition hit (`QGD` via `1.c4 e6 2.Nc3 Nf6 3.d4 d5`): **`true`**. Silent rating median inferred: **`3195`**. FSRS-6 cards auto-updated: **`7`**. Leak buckets (`loss > 10%`): `hangingMine: 1`, `isolatedPawns: 1`, `earlyOpeningLoss: 1`, `middlegameLoss: 1`.
    - **Bug caught:** Lichess NDJSON `analysis[]` uses **`ev.eval`** (not `ev.cp`) — fixed in both `bench-sf19-accuracy-and-asm.mjs` and `bench-motifs-and-personalization.mjs`.
+
+6. **Experimental R&D: Anomaly `blood v0.0.27` vs Node 22 JS** (`benchmarks/blood-rd/run-blood-bench.mjs`, Ticket `#11`)
+   - Task: `200,000` chess FEN piece-count + material-balance scans (`checksum = 5200100000`, `0` errors on both sides, `blood test` 1/1 passed).
+   - **`blood 0.0.27` native binary:** **`190.3 KiB`** binary (built in `1,564 ms`), **`37.03 ms` median** (`[35.17, 64.66]`, *includes ~2 ms subprocess spawn overhead*).
+   - **Node 22 V8 JS (in-process):** **`58.85 ms` median** (`[53.92, 80.20]`) → **`blood` was `1.59×` faster** on 5 alternating runs.
+   - *Caveats:* `wasm32-unknown-unknown` WASM comparison skipped because `wasm-ld` is not installed on this VM; pre-alpha language stays outside production bundle (see ADR 0006).
+
