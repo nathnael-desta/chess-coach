@@ -200,4 +200,82 @@ describe("real Lichess-analyzed corpus parity & VerifiedFact replay soundness", 
       ),
     ).toBe(true);
   });
+
+  it("loads offline CC0 ECO EPD table and resolves canonical openings cleanly", () => {
+    const raw = fs.readFileSync("public/data/eco-epd.json", "utf8");
+    const table = JSON.parse(raw) as Record<string, [string, string]>;
+    expect(Object.keys(table).length).toBeGreaterThan(3500);
+    // 1. e4 c5 2. Nc3 (Closed Sicilian)
+    const epd = toCanonicalEpd("rnbqkbnr/pp1ppppp/8/2p5/4P3/2N5/PPPP1PPP/R1BQKBNR b KQkq - 1 2");
+    expect(epd).not.toBeNull();
+    expect(table[epd!]).toEqual(["B23", "Sicilian Defense: Closed"]);
+  });
+
+  it("detects SKEWER and DISCOVERED_ATTACK facts with zero unverifiable outputs", async () => {
+    const { extractMomentFacts } = await import("../src/domain/facts.js");
+    // Black rook on e8 skewers White king on e2 with queen on e1 behind it? Even simpler:
+    // After White plays 1. a3, Black rook e8 skewers White king e4 and queen e1.
+    const mustValid = (s: string): ValidatedFen => {
+      const r = validateFen(s);
+      if (typeof r !== "string") throw new Error(`Invalid test FEN: ${r.error}`);
+      return r;
+    };
+    const rootFen = mustValid("4r2k/8/8/8/4Q3/8/P7/4R2K w - - 0 1");
+    const afterFen = mustValid("4r2k/8/8/8/4Q3/P7/8/4R2K b - - 0 1");
+    const facts = extractMomentFacts({
+      ply: {
+        ply: 41,
+        positionKey: toCanonicalEpd(rootFen)!,
+        fenBefore: rootFen,
+        fenAfter: afterFen,
+        san: "a3" as never,
+        playedUci: "a2a3",
+        mover: "white",
+        evalBefore: { kind: "cp", whiteCp: asWhiteCp(0) },
+        evalAfter: { kind: "cp", whiteCp: asWhiteCp(-900) },
+        winPctLoss: 45,
+        bestUci: null,
+        bestSan: null,
+        variation: [],
+        judgment: "Blunder",
+        judgmentComment: null,
+        clockSec: null,
+        timeSpentSec: null,
+        conversionSlip: false,
+      },
+      deviation: { kind: "none", lastMatchedPly: 0 },
+    });
+    expect(facts.some((f) => f.code === "SKEWER")).toBe(true);
+    for (const f of facts) {
+      expect(replayVerifyFact(f, rootFen, afterFen)).toBe(true);
+    }
+
+    // Discovered attack: White queen on e1, Black knight on e5 blocking Black rook on e8 -> Ke5 / e1?
+    const dRoot = mustValid("4r2k/8/8/4n3/8/8/P7/4Q2K w - - 0 1");
+    const dAfter = mustValid("4r2k/8/8/4n3/8/P7/8/4Q2K b - - 0 1");
+    const dFacts = extractMomentFacts({
+      ply: {
+        ply: 41,
+        positionKey: toCanonicalEpd(dRoot)!,
+        fenBefore: dRoot,
+        fenAfter: dAfter,
+        san: "a3" as never,
+        playedUci: "a2a3",
+        mover: "white",
+        evalBefore: { kind: "cp", whiteCp: asWhiteCp(0) },
+        evalAfter: { kind: "cp", whiteCp: asWhiteCp(-500) },
+        winPctLoss: 30,
+        bestUci: null,
+        bestSan: null,
+        variation: [],
+        judgment: "Blunder",
+        judgmentComment: null,
+        clockSec: null,
+        timeSpentSec: null,
+        conversionSlip: false,
+      },
+      deviation: { kind: "none", lastMatchedPly: 0 },
+    });
+    expect(dFacts.some((f) => f.code === "DISCOVERED_ATTACK")).toBe(true);
+  });
 });

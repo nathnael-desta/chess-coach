@@ -196,4 +196,32 @@ describe("100-case adversarial Claim Verifier mutation suite", () => {
     }
     expect(rejected / clean.length).toBeLessThanOrEqual(0.05);
   });
+
+  it("gates whyNotPlayed and betterPlan through all 7 deterministic checks", () => {
+    const poisonedWhyNot = verifyDigestMoment({
+      draft: draft({ whyNotPlayed: "Avoid Ng5 because Qh5+ wins your rook." }),
+      moment: baseMoment,
+      explorerAvailable: false,
+    });
+    expect(poisonedWhyNot.ok).toBe(false);
+    expect(poisonedWhyNot.reasons.some((r) => r.includes("Gate 2"))).toBe(true);
+
+    const poisonedBetter = verifyDigestMoment({
+      draft: draft({ betterPlan: "Play d3 to set up a textbook skewer on c5." }),
+      moment: baseMoment,
+      explorerAvailable: false,
+    });
+    expect(poisonedBetter.ok).toBe(false);
+    expect(poisonedBetter.reasons.some((r) => r.includes("Gate 4"))).toBe(true);
+
+    const cleanFull = verifyDigestMoment({
+      draft: draft({
+        whyNotPlayed: "Ng5 stepped off your Study plan and dropped 16% win chance.",
+        betterPlan: "Play d3 instead to keep central balance before O-O.",
+      }),
+      moment: baseMoment,
+      explorerAvailable: false,
+    });
+    expect(cleanFull.ok).toBe(true);
+  });
 });

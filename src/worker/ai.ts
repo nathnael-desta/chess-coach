@@ -84,6 +84,8 @@ const DraftDigestMomentSchema = z.object({
   ply: z.number().int().positive(),
   headline: z.string().min(1).max(180),
   why: z.string().min(1).max(500),
+  whyNotPlayed: z.string().max(400).default(""),
+  betterPlan: z.string().max(400).default(""),
   plan: z.string().max(400).default(""),
   fact_refs: z.array(z.string().min(1)).min(1),
 });
@@ -99,6 +101,8 @@ export interface FinalDigestMoment {
   readonly ply: number;
   readonly headline: string;
   readonly why: string;
+  readonly whyNotPlayed: string;
+  readonly betterPlan: string;
   readonly plan: string;
   readonly fact_refs: readonly string[];
   readonly status: "verified" | "repaired" | "fallback";
@@ -293,6 +297,20 @@ function makeFallbackMoment(m: KeyMoment, reasons?: readonly string[]): FinalDig
           : `Outside your Study at move ${m.moveNumber}`
         : `${m.judgment} at move ${m.moveNumber} (${m.playedSan})`,
     why: m.deterministicFallback,
+    whyNotPlayed:
+      m.whyNotPlayedFallback ??
+      (isOppDev
+        ? `Opponent chose ${m.playedSan}, stepping off your Study line.`
+        : m.winPctLoss >= 3
+          ? `${m.playedSan} dropped roughly ${Math.round(m.winPctLoss)}% winning chances.`
+          : `${m.playedSan} left your Study line.`),
+    betterPlan:
+      m.betterPlanFallback ??
+      (m.studyExpected
+        ? `Play ${m.studyExpected} to follow your Study.`
+        : m.bestSan && m.bestSan !== m.playedSan
+          ? `Try ${m.bestSan} instead${m.witnessPv.length > 1 ? ` (line: ${m.witnessPv.slice(0, 4).join(" ")})` : ""}.`
+          : "Keep checking opponent threats before moving."),
     plan: m.bestSan ? `Focus on ${m.bestSan} next time.` : "Keep checking threats before moving.",
     fact_refs: m.facts.map((f) => f.id),
     status: "fallback",
@@ -358,7 +376,7 @@ export async function generateGameDigest(args: {
             method: "POST",
             headers: { "Content-Type": "application/json", "x-goog-api-key": byoGoogleApiKey },
             body: JSON.stringify(buildGoogleBody(system, user, gm, maxTokens)),
-            signal: AbortSignal.timeout(25_000),
+            signal: AbortSignal.timeout(30_000),
           });
           if (!res.ok) throw new Error(`HTTP ${res.status}`);
           const json = (await res.json()) as {
@@ -396,7 +414,7 @@ export async function generateGameDigest(args: {
   let lastReason = "No AI provider configured; using verified deterministic facts.";
   for (const runner of runners) {
     try {
-      const raw = await runner.call(dsl.system, dsl.user, 700);
+      const raw = await runner.call(dsl.system, dsl.user, 1400);
       if (!raw) {
         lastReason = `${runner.model}: empty response`;
         continue;
@@ -417,7 +435,12 @@ export async function generateGameDigest(args: {
 
       const finalById = new Map<string, FinalDigestMoment>();
       for (const p of check.passed) {
-        finalById.set(p.id, { ...p, status: "verified" });
+        finalById.set(p.id, {
+          ...p,
+          whyNotPlayed: p.whyNotPlayed ?? "",
+          betterPlan: p.betterPlan ?? "",
+          status: "verified",
+        });
       }
 
       // Attempt 2: targeted single-moment repair ONLY for rejected moments
@@ -425,7 +448,7 @@ export async function generateGameDigest(args: {
         const repairPrompt = buildMomentRepairPrompt({ moment: fail.moment, reasons: fail.reasons });
         repairIn += estimateTokens(repairPrompt);
         try {
-          const repairRaw = await runner.call(null, repairPrompt, 220);
+          const repairRaw = await runner.call(null, repairPrompt, 320);
           if (repairRaw) {
             estOut += estimateTokens(repairRaw);
             const repaired = parseSingleMomentJson(repairRaw);
@@ -437,7 +460,14 @@ export async function generateGameDigest(args: {
                 explorerAvailable: context.explorerAvailable,
               }).ok
             ) {
-              finalById.set(fail.moment.id, { ...repaired, id: fail.moment.id, ply: fail.moment.ply, status: "repaired" });
+              finalById.set(fail.moment.id, {
+                ...repaired,
+                id: fail.moment.id,
+                ply: fail.moment.ply,
+                whyNotPlayed: repaired.whyNotPlayed ?? "",
+                betterPlan: repaired.betterPlan ?? "",
+                status: "repaired",
+              });
               continue;
             }
           }

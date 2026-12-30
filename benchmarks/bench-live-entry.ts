@@ -59,7 +59,7 @@ function loadContexts(files: string[], maxGames: number): { id: string; ctx: Dig
         plies,
         playerColor: "black",
         deviation: { kind: "none", lastMatchedPly: 0 },
-        maxMoments: 4,
+        maxMoments: 10,
       });
       if (moments.length < 2) continue;
       out.push({
@@ -194,7 +194,7 @@ export async function runLiveBench(args: {
 
   const targets: { provider: string; model: string; fn: (s: string | null, u: string, mt: number) => ReturnType<typeof callGoogle> }[] = [];
   if (args.googleKey) {
-    for (const gm of ["gemini-3.5-flash-lite", "gemma-4-31b-it", "gemini-4-hydrogen"]) {
+    for (const gm of ["gemini-3.5-flash-lite", "gemma-4-31b-it"]) {
       targets.push({
         provider: "google_ai_studio",
         model: gm,
@@ -203,11 +203,13 @@ export async function runLiveBench(args: {
     }
   }
   if (args.cfToken && args.cfAccount) {
-    targets.push({
-      provider: "cloudflare_workers_ai",
-      model: "@cf/google/gemma-4-26b-a4b-it",
-      fn: (s, u, mt) => callWorkersAiRest(args.cfAccount!, args.cfToken!, "@cf/google/gemma-4-26b-a4b-it", s, u, mt),
-    });
+    for (const wm of ["@cf/google/gemma-4-26b-a4b-it", "@cf/zai-org/glm-4.7-flash"]) {
+      targets.push({
+        provider: "cloudflare_workers_ai",
+        model: wm,
+        fn: (s, u, mt) => callWorkersAiRest(args.cfAccount!, args.cfToken!, wm, s, u, mt),
+      });
+    }
   }
 
   for (const t of targets) {
@@ -226,11 +228,11 @@ export async function runLiveBench(args: {
     const sampleRejectionReasons: string[] = [];
     let sampleSummary: string | null = null;
 
-    const gamesForModel = t.model === "gemini-4-hydrogen" ? contexts.slice(0, 1) : contexts;
+    const gamesForModel = contexts;
     for (const { id, ctx } of gamesForModel) {
       process.stderr.write(`[bench] ${t.provider}/${t.model} game ${id}...\n`);
       const dsl = serializeCompactDigestDsl(ctx);
-      const r = await t.fn(dsl.system, dsl.user, 750);
+      const r = await t.fn(dsl.system, dsl.user, 1400);
       if (!r.ok) {
         httpFail++;
         sampleErrors.push(`${id}: HTTP ${r.status} ${r.err}`);
