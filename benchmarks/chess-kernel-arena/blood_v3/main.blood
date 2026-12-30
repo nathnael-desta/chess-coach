@@ -1,0 +1,446 @@
+namespace chess_kernel_v3
+
+// Per-piece-type zero-dispatch bitboard motif kernel (v3).
+// Improvements over v2:
+//   - Bulk shift pawn attacks (zero loop over pawns for attacks, center, or forks!)
+//   - Separate loops per piece-type bitboard (zero 7-way if/else dispatch!)
+//   - Queen forks/attacks fuse bishop_att + rook_att cleanly
+
+const NOT_A: u64 = 0xfefefefefefefefe
+const NOT_H: u64 = 0x7f7f7f7f7f7f7f7f
+const NOT_AB: u64 = 0xfcfcfcfcfcfcfcfc
+const NOT_GH: u64 = 0x3f3f3f3f3f3f3f3f
+const CENTER_MASK: u64 = 0x0000001818000000
+const MAIN_DIAG: u64 = 0x8040201008040201
+const ANTI_DIAG: u64 = 0x0102040810204080
+const FILE_A: u64 = 0x0101010101010101
+const ALL_ONES: u64 = 0xffffffffffffffff
+const ABOVE_RANK_0: u64 = 0xffffffffffffff00
+
+@overflow(wrap)
+@inline(always)
+fn shl(x: u64, s: u64) -> u64 {
+    x << s
+}
+
+@overflow(wrap)
+@inline(always)
+fn shr(x: u64, s: u64) -> u64 {
+    x >> s
+}
+
+@overflow(wrap)
+@inline(always)
+fn bit(sq: u64) -> u64 {
+    shl(1, sq)
+}
+
+@overflow(wrap)
+@inline(always)
+fn file_mask(f: u64) -> u64 {
+    shl(FILE_A, f)
+}
+
+@overflow(wrap)
+@inline(always)
+fn above_rank(r: u64) -> u64 {
+    shl(ABOVE_RANK_0, shl(r, 3))
+}
+
+@overflow(wrap)
+@inline(always)
+fn below_rank(r: u64) -> u64 {
+    shl(1, shl(r, 3)) - 1
+}
+
+@overflow(wrap)
+@inline(always)
+fn knight_att(b: u64) -> u64 {
+    let l1 = shr(b, 1) & NOT_H
+    let l2 = shr(b, 2) & NOT_GH
+    let r1 = shl(b, 1) & NOT_A
+    let r2 = shl(b, 2) & NOT_AB
+    let h1 = l1 | r1
+    let h2 = l2 | r2
+    shl(h1, 16) | shr(h1, 16) | shl(h2, 8) | shr(h2, 8)
+}
+
+@overflow(wrap)
+@inline(always)
+fn king_att(b: u64) -> u64 {
+    let l1 = shr(b, 1) & NOT_H
+    let r1 = shl(b, 1) & NOT_A
+    let k1 = b | l1 | r1
+    shl(k1, 8) | shr(k1, 8) | l1 | r1
+}
+
+@overflow(wrap)
+@inline(always)
+fn pos_ray(ray: u64, occ: u64) -> u64 {
+    let blockers = ray & occ
+    if blockers == 0 {
+        ray
+    } else {
+        let mask = shl(1, blockers.trailing_zeros())
+        ray & (mask | (mask - 1))
+    }
+}
+
+@overflow(wrap)
+@inline(always)
+fn neg_ray(ray: u64, occ: u64) -> u64 {
+    let blockers = ray & occ
+    if blockers == 0 {
+        ray
+    } else {
+        let mask = shl(1, 63 - blockers.leading_zeros())
+        ray & (ALL_ONES ^ (mask - 1))
+    }
+}
+
+@overflow(wrap)
+@inline(always)
+fn rook_att(sq: u64, occ: u64) -> u64 {
+    let f = sq & 7
+    let rshift = shl(shr(sq, 3), 3)
+    let fm = shl(FILE_A, f)
+    let rm = shl(0xff, rshift)
+    pos_ray(fm & shl(ABOVE_RANK_0, rshift), occ)
+        | neg_ray(fm & (shl(1, rshift) - 1), occ)
+        | pos_ray(rm & shl(0xfffffffffffffffe, sq), occ)
+        | neg_ray(rm & (shl(1, sq) - 1), occ)
+}
+
+@overflow(wrap)
+@inline(always)
+fn bishop_att(sq: u64, occ: u64) -> u64 {
+    let f = sq & 7
+    let r = shr(sq, 3)
+    let rshift = shl(r, 3)
+    let above = shl(ABOVE_RANK_0, rshift)
+    let below = shl(1, rshift) - 1
+    let diag = if r >= f { shl(MAIN_DIAG, shl(r - f, 3)) } else { shr(MAIN_DIAG, shl(f - r, 3)) }
+    let s = r + f
+    let adiag = if s >= 7 { shl(ANTI_DIAG, shl(s - 7, 3)) } else { shr(ANTI_DIAG, shl(7 - s, 3)) }
+    pos_ray(diag & above, occ)
+        | neg_ray(diag & below, occ)
+        | pos_ray(adiag & above, occ)
+        | neg_ray(adiag & below, occ)
+}
+
+@overflow(wrap)
+@export("analyze_fen_motifs")
+pub fn analyze_fen_motifs(fen: [u8]) -> i64 {
+    let wp: u64 = 0
+    let wn: u64 = 0
+    let wb: u64 = 0
+    let wr: u64 = 0
+    let wq: u64 = 0
+    let wk: u64 = 0
+    let bp: u64 = 0
+    let bn: u64 = 0
+    let bb: u64 = 0
+    let br: u64 = 0
+    let bq: u64 = 0
+    let bk: u64 = 0
+
+    let rank: i64 = 7
+    let file: i64 = 0
+    let idx: u64 = 0
+    let n = fen.len()
+    let white_to_move = true
+
+    while idx < n {
+        let ch = fen[idx]
+        idx += 1
+        if ch == 32 {
+            if idx < n && fen[idx] == 98 {
+                white_to_move = false
+            }
+            break
+        } else if ch == 47 {
+            rank -= 1
+            file = 0
+        } else if ch >= 49 && ch <= 56 {
+            file += (ch - 48).to_i64()
+        } else {
+            if rank < 0 || rank > 7 || file < 0 || file > 7 {
+                return 63
+            }
+            let b = bit((rank * 8 + file).to_u64())
+            if ch == 80 { wp = wp | b }
+            else if ch == 78 { wn = wn | b }
+            else if ch == 66 { wb = wb | b }
+            else if ch == 82 { wr = wr | b }
+            else if ch == 81 { wq = wq | b }
+            else if ch == 75 { wk = wk | b }
+            else if ch == 112 { bp = bp | b }
+            else if ch == 110 { bn = bn | b }
+            else if ch == 98 { bb = bb | b }
+            else if ch == 114 { br = br | b }
+            else if ch == 113 { bq = bq | b }
+            else if ch == 107 { bk = bk | b }
+            else { return 63 }
+            file += 1
+        }
+    }
+
+    let white_occ = wp | wn | wb | wr | wq | wk
+    let black_occ = bp | bn | bb | br | bq | bk
+    let occ = white_occ | black_occ
+    let piece_count = occ.popcount()
+    if piece_count == 0 || piece_count > 32 || wk.popcount() != 1 || bk.popcount() != 1 {
+        return 63
+    }
+
+    let my_occ = if white_to_move { white_occ } else { black_occ }
+    let opp_occ = if white_to_move { black_occ } else { white_occ }
+    let my_p = if white_to_move { wp } else { bp }
+    let my_n = if white_to_move { wn } else { bn }
+    let my_b = if white_to_move { wb } else { bb }
+    let my_r = if white_to_move { wr } else { br }
+    let my_q = if white_to_move { wq } else { bq }
+    let my_k = if white_to_move { wk } else { bk }
+    let opp_p = if white_to_move { bp } else { wp }
+    let opp_n = if white_to_move { bn } else { wn }
+    let opp_b = if white_to_move { bb } else { wb }
+    let opp_r = if white_to_move { br } else { wr }
+    let opp_q = if white_to_move { bq } else { wq }
+    let opp_k = if white_to_move { bk } else { wk }
+
+    let opp_high = opp_k | opp_q | opp_r
+    let opp_minor = opp_n | opp_b
+    let opp_hm = opp_high | opp_minor
+
+    let my_att: u64 = 0
+    let center_bal: i64 = 0
+    let fork_like = false
+    let fork_n_cands: u64 = 0
+    let fork_b_cands: u64 = 0
+    let fork_r_cands: u64 = 0
+    let fork_q_cands: u64 = 0
+    let fork_p_cands: u64 = 0
+
+    // Bulk pawn attacks & forks (zero loop!)
+    if white_to_move {
+        let p_l = shl(my_p, 7) & NOT_H
+        let p_r = shl(my_p, 9) & NOT_A
+        my_att = p_l | p_r | king_att(my_k)
+        center_bal = ((p_l & CENTER_MASK).popcount() + (p_r & CENTER_MASK).popcount()).to_i64()
+        let hi_l = shr(opp_high, 7) & NOT_A
+        let hi_r = shr(opp_high, 9) & NOT_H
+        if (my_p & hi_l & hi_r) != 0 {
+            fork_like = true
+        } else {
+            fork_p_cands = my_p & (shr(opp_hm, 7) & NOT_A) & (shr(opp_hm, 9) & NOT_H)
+        }
+    } else {
+        let p_l = shr(my_p, 9) & NOT_H
+        let p_r = shr(my_p, 7) & NOT_A
+        my_att = p_l | p_r | king_att(my_k)
+        center_bal = ((p_l & CENTER_MASK).popcount() + (p_r & CENTER_MASK).popcount()).to_i64()
+        let hi_l = shl(opp_high, 9) & NOT_A
+        let hi_r = shl(opp_high, 7) & NOT_H
+        if (my_p & hi_l & hi_r) != 0 {
+            fork_like = true
+        } else {
+            fork_p_cands = my_p & (shl(opp_hm, 9) & NOT_A) & (shl(opp_hm, 7) & NOT_H)
+        }
+    }
+    center_bal += (king_att(my_k) & CENTER_MASK).popcount().to_i64()
+
+    // Friendly knights
+    let rem = my_n
+    while rem != 0 {
+        let m = bit(rem.trailing_zeros())
+        rem = rem & (rem - 1)
+        let att = knight_att(m)
+        my_att = my_att | att
+        center_bal += (att & CENTER_MASK).popcount().to_i64()
+        if !fork_like {
+            if (att & opp_high).popcount() >= 2 { fork_like = true }
+            else if (att & opp_hm).popcount() >= 2 { fork_n_cands = fork_n_cands | m }
+        }
+    }
+    // Friendly bishops
+    rem = my_b
+    while rem != 0 {
+        let sq = rem.trailing_zeros()
+        let m = bit(sq)
+        rem = rem & (rem - 1)
+        let att = bishop_att(sq, occ)
+        my_att = my_att | att
+        center_bal += (att & CENTER_MASK).popcount().to_i64()
+        if !fork_like {
+            if (att & opp_high).popcount() >= 2 { fork_like = true }
+            else if (att & opp_hm).popcount() >= 2 { fork_b_cands = fork_b_cands | m }
+        }
+    }
+    // Friendly rooks
+    rem = my_r
+    while rem != 0 {
+        let sq = rem.trailing_zeros()
+        let m = bit(sq)
+        rem = rem & (rem - 1)
+        let att = rook_att(sq, occ)
+        my_att = my_att | att
+        center_bal += (att & CENTER_MASK).popcount().to_i64()
+        if !fork_like {
+            if (att & opp_high).popcount() >= 2 { fork_like = true }
+            else if (att & opp_hm).popcount() >= 2 { fork_r_cands = fork_r_cands | m }
+        }
+    }
+    // Friendly queens
+    rem = my_q
+    while rem != 0 {
+        let sq = rem.trailing_zeros()
+        let m = bit(sq)
+        rem = rem & (rem - 1)
+        let att = bishop_att(sq, occ) | rook_att(sq, occ)
+        my_att = my_att | att
+        center_bal += (att & CENTER_MASK).popcount().to_i64()
+        if !fork_like {
+            if (att & opp_high).popcount() >= 2 { fork_like = true }
+            else if (att & opp_hm).popcount() >= 2 { fork_q_cands = fork_q_cands | m }
+        }
+    }
+
+    // Opponent attacks (bulk pawns + king + typed loops)
+    let opp_att: u64 = 0
+    if white_to_move {
+        let p_l = shr(opp_p, 9) & NOT_H
+        let p_r = shr(opp_p, 7) & NOT_A
+        opp_att = p_l | p_r | king_att(opp_k)
+        center_bal -= ((p_l & CENTER_MASK).popcount() + (p_r & CENTER_MASK).popcount()).to_i64()
+    } else {
+        let p_l = shl(opp_p, 7) & NOT_H
+        let p_r = shl(opp_p, 9) & NOT_A
+        opp_att = p_l | p_r | king_att(opp_k)
+        center_bal -= ((p_l & CENTER_MASK).popcount() + (p_r & CENTER_MASK).popcount()).to_i64()
+    }
+    center_bal -= (king_att(opp_k) & CENTER_MASK).popcount().to_i64()
+
+    rem = opp_n
+    while rem != 0 {
+        let att = knight_att(bit(rem.trailing_zeros()))
+        rem = rem & (rem - 1)
+        opp_att = opp_att | att
+        center_bal -= (att & CENTER_MASK).popcount().to_i64()
+    }
+    rem = opp_b
+    while rem != 0 {
+        let att = bishop_att(rem.trailing_zeros(), occ)
+        rem = rem & (rem - 1)
+        opp_att = opp_att | att
+        center_bal -= (att & CENTER_MASK).popcount().to_i64()
+    }
+    rem = opp_r
+    while rem != 0 {
+        let att = rook_att(rem.trailing_zeros(), occ)
+        rem = rem & (rem - 1)
+        opp_att = opp_att | att
+        center_bal -= (att & CENTER_MASK).popcount().to_i64()
+    }
+    rem = opp_q
+    while rem != 0 {
+        let sq = rem.trailing_zeros()
+        rem = rem & (rem - 1)
+        let att = bishop_att(sq, occ) | rook_att(sq, occ)
+        opp_att = opp_att | att
+        center_bal -= (att & CENTER_MASK).popcount().to_i64()
+    }
+
+    if !fork_like && (fork_p_cands | fork_n_cands | fork_b_cands | fork_r_cands | fork_q_cands) != 0 {
+        let valuable_mask = opp_high | (opp_minor & (ALL_ONES ^ opp_att))
+        if fork_p_cands != 0 {
+            if white_to_move {
+                if (fork_p_cands & (shr(valuable_mask, 7) & NOT_A) & (shr(valuable_mask, 9) & NOT_H)) != 0 {
+                    fork_like = true
+                }
+            } else if (fork_p_cands & (shl(valuable_mask, 9) & NOT_A) & (shl(valuable_mask, 7) & NOT_H)) != 0 {
+                fork_like = true
+            }
+        }
+        rem = fork_n_cands
+        while !fork_like && rem != 0 {
+            let m = bit(rem.trailing_zeros())
+            rem = rem & (rem - 1)
+            if (knight_att(m) & valuable_mask).popcount() >= 2 { fork_like = true }
+        }
+        rem = fork_b_cands
+        while !fork_like && rem != 0 {
+            let sq = rem.trailing_zeros()
+            rem = rem & (rem - 1)
+            if (bishop_att(sq, occ) & valuable_mask).popcount() >= 2 { fork_like = true }
+        }
+        rem = fork_r_cands
+        while !fork_like && rem != 0 {
+            let sq = rem.trailing_zeros()
+            rem = rem & (rem - 1)
+            if (rook_att(sq, occ) & valuable_mask).popcount() >= 2 { fork_like = true }
+        }
+        rem = fork_q_cands
+        while !fork_like && rem != 0 {
+            let sq = rem.trailing_zeros()
+            rem = rem & (rem - 1)
+            if ((bishop_att(sq, occ) | rook_att(sq, occ)) & valuable_mask).popcount() >= 2 { fork_like = true }
+        }
+    }
+
+    let in_check = (my_k & opp_att) != 0
+    let hanging_opp = ((opp_occ ^ opp_k) & my_att & (ALL_ONES ^ opp_att)).popcount()
+    let hanging_mine = ((my_occ ^ my_k) & opp_att & (ALL_ONES ^ my_att)).popcount()
+    let has_bishop_pair = my_b.popcount() >= 2 && opp_b.popcount() < 2
+
+    let all_pawns = wp | bp
+    let open_files_mask: u64 = 0
+    for f in 0..8 {
+        if (file_mask(f) & all_pawns) == 0 {
+            open_files_mask = open_files_mask | bit(f)
+        }
+    }
+
+    let isolated: u64 = 0
+    let passed: u64 = 0
+    let rem_p = my_p
+    while rem_p != 0 {
+        let sq = rem_p.trailing_zeros()
+        rem_p = rem_p & (rem_p - 1)
+        let f = sq & 7
+        let r = shr(sq, 3)
+        let adj: u64 = 0
+        if f > 0 { adj = adj | file_mask(f - 1) }
+        if f < 7 { adj = adj | file_mask(f + 1) }
+        if (adj & my_p) == 0 { isolated += 1 }
+        let span = adj | file_mask(f)
+        let front = if white_to_move { above_rank(r) } else { below_rank(r) }
+        if (span & front & opp_p) == 0 { passed += 1 }
+    }
+
+    let w_mat = wp.popcount().to_i64() + (wn.popcount() + wb.popcount()).to_i64() * 3 + wr.popcount().to_i64() * 5 + wq.popcount().to_i64() * 9
+    let b_mat = bp.popcount().to_i64() + (bn.popcount() + bb.popcount()).to_i64() * 3 + br.popcount().to_i64() * 5 + bq.popcount().to_i64() * 9
+    let mat_delta = if white_to_move { w_mat - b_mat } else { b_mat - w_mat }
+
+    let kf = my_k.trailing_zeros() & 7
+    let king_center = kf >= 3 && kf <= 5
+
+    let ho = if hanging_opp > 31 { 31 } else { hanging_opp }
+    let hm = if hanging_mine > 31 { 31 } else { hanging_mine }
+    let out: u64 = piece_count
+    if in_check { out = out | shl(1, 6) }
+    if has_bishop_pair { out = out | shl(1, 7) }
+    if king_center { out = out | shl(1, 8) }
+    if fork_like { out = out | shl(1, 9) }
+    out = out | shl(ho, 10)
+    out = out | shl(hm, 15)
+    out = out | shl(isolated, 20)
+    out = out | shl(passed, 24)
+    out = out | shl((mat_delta + 128).to_u64(), 28)
+    out = out | shl((center_bal + 128).to_u64(), 36)
+    out = out | shl(open_files_mask, 44)
+    out.to_i64()
+}
+
+pub fn main() -> u8 {
+    0
+}
