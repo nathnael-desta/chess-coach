@@ -39,7 +39,7 @@ import {
 } from "./auth.js";
 import { ensureSchema } from "./db.js";
 import type { AppConfig, KvLike, SqlStore, WorkersAiBinding } from "./env.js";
-import type { LichessAdapter } from "./lichess.js";
+import { LICHESS_USER_AGENT, type LichessAdapter } from "./lichess.js";
 
 const SESSION_COOKIE = "chess_coach_session";
 
@@ -327,7 +327,10 @@ export function createApp(deps: AppDeps) {
 
     const tokenRes = await fetcher("https://lichess.org/api/token", {
       method: "POST",
-      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      headers: {
+        "Content-Type": "application/x-www-form-urlencoded",
+        "User-Agent": LICHESS_USER_AGENT,
+      },
       body: new URLSearchParams({
         grant_type: "authorization_code",
         code,
@@ -345,7 +348,10 @@ export function createApp(deps: AppDeps) {
     }
 
     const acctRes = await fetcher("https://lichess.org/api/account", {
-      headers: { Authorization: `Bearer ${tokenJson.access_token}` },
+      headers: {
+        Authorization: `Bearer ${tokenJson.access_token}`,
+        "User-Agent": LICHESS_USER_AGENT,
+      },
     });
     if (!acctRes.ok) {
       return c.redirect("/?authError=account_lookup_failed", 302);
@@ -478,24 +484,20 @@ export function createApp(deps: AppDeps) {
     });
   });
 
-  app.post("/games/sync", async (c) => {
-    const player = c.get("player");
-    if (!player) return c.json({ error: "Sign in required" }, 401);
-    const parsed = SyncGamesSchema.safeParse(await c.req.json().catch(() => ({})));
-    if (!parsed.success) return c.json({ error: "Invalid sync payload" }, 400);
-
-    const fetched = parsed.data.games
-      ? parsed.data.games
-      : await deps.lichess
-          .fetchUserGames({
-            username: parsed.data.username ?? player.lichessUsername,
-            max: parsed.data.max,
-            token: player.accessToken,
-          })
-          .catch((err) => {
-            throw err;
-          });
-
+  async function syncFetchedGames(
+    player: PlayerSession,
+    fetched: readonly {
+      readonly id: string;
+      readonly speed: string;
+      readonly createdAt: number;
+      readonly pgn: string;
+      readonly playerColor: "white" | "black";
+      readonly playerRating: number | null;
+      readonly openingName: string | null;
+      readonly accuracy: number | null;
+      readonly analysis: readonly RawLichessEval[];
+    }[],
+  ) {
     const repMap = await loadRepertoireMap(deps.store, player.playerId);
     const ratings: number[] = [];
     let syncedCount = 0;
@@ -646,7 +648,163 @@ export function createApp(deps: AppDeps) {
       ]);
     }
 
-    return c.json({ ok: true, syncedCount, fsrsRecorded, inferredElo: player.zenMode ? null : inferredElo });
+    return { ok: true, syncedCount, fsrsRecorded, inferredElo: player.zenMode ? null : inferredElo };
+  }
+
+  app.get("/lichess/profile", async (c) => {
+    const player = c.get("player");
+    if (!player) return c.json({ error: "Sign in required" }, 401);
+    const username = c.req.query("username")?.trim() || player.lichessUsername;
+    try {
+      const profile = await deps.lichess.fetchUserProfile(username, player.accessToken);
+      const maskPerf = (p: typeof profile.perfs.rapid) =>
+        p ? (player.zenMode ? { games: p.games, rating: null, prog: null } : p) : null;
+      return c.json({
+        username: profile.username,
+        zenMode: player.zenMode,
+        perfs: {
+          rapid: maskPerf(profile.perfs.rapid),
+          blitz: maskPerf(profile.perfs.blitz),
+          bullet: maskPerf(profile.perfs.bullet),
+          classical: maskPerf(profile.perfs.classical),
+          puzzle: maskPerf(profile.perfs.puzzle),
+        },
+        counts: profile.counts,
+      });
+    } catch (err) {
+      return c.json({ error: err instanceof Error ? err.message : "Failed to load Lichess profile" }, 502);
+    }
+  });
+
+  app.get("/lichess/activity", async (c) => {
+    const player = c.get("player");
+    if (!player) return c.json({ error: "Sign in required" }, 401);
+    const username = c.req.query("username")?.trim() || player.lichessUsername;
+    try {
+      const days = await deps.lichess.fetchUserActivity(username, player.accessToken);
+      const masked = days.map((d) => ({
+        start: d.start,
+        end: d.end,
+        games: d.games.map((g) => ({
+          perf: g.perf,
+          win: g.win,
+          loss: g.loss,
+          draw: g.draw,
+          rpBefore: player.zenMode ? null : g.rpBefore,
+          rpAfter: player.zenMode ? null : g.rpAfter,
+        })),
+        puzzles: d.puzzles
+          ? {
+              win: d.puzzles.win,
+              loss: d.puzzles.loss,
+              rpAfter: player.zenMode ? null : d.puzzles.rpAfter,
+            }
+          : null,
+        studiesCount: d.studiesCount,
+      }));
+      return c.json({ username, zenMode: player.zenMode, days: masked });
+    } catch (err) {
+      return c.json({ error: err instanceof Error ? err.message : "Failed to load Lichess activity" }, 502);
+    }
+  });
+
+  app.get("/lichess/studies", async (c) => {
+    const player = c.get("player");
+    if (!player) return c.json({ error: "Sign in required" }, 401);
+    const username = c.req.query("username")?.trim() || player.lichessUsername;
+    try {
+      const list = await deps.lichess.fetchUserStudiesList(username, player.accessToken);
+      const existing = await deps.store.all<{ study_id: string; chapter_count: number; synced_at: number }>(
+        `SELECT study_id, chapter_count, synced_at FROM studies WHERE player_id = ?`,
+        [player.playerId],
+      );
+      const importedMap = new Map(existing.results.map((r) => [r.study_id, r]));
+      return c.json({
+        username,
+        studies: list.map((s) => {
+          const hit = importedMap.get(s.id);
+          return {
+            ...s,
+            imported: Boolean(hit),
+            chapterCount: hit?.chapter_count ?? null,
+            syncedAt: hit?.synced_at ?? null,
+          };
+        }),
+      });
+    } catch (err) {
+      return c.json({ error: err instanceof Error ? err.message : "Failed to list Lichess Studies" }, 502);
+    }
+  });
+
+  app.get("/lichess/games", async (c) => {
+    const player = c.get("player");
+    if (!player) return c.json({ error: "Sign in required" }, 401);
+    const username = c.req.query("username")?.trim() || player.lichessUsername;
+    const perfType = c.req.query("perfType") || "all";
+    const max = Math.min(40, Math.max(1, Number(c.req.query("max") ?? "20") || 20));
+    try {
+      const list = await deps.lichess.fetchUserGameSummaries({
+        username,
+        max,
+        perfType,
+        token: player.accessToken,
+      });
+      const existing = await deps.store.all<{ lichess_game_id: string }>(
+        `SELECT lichess_game_id FROM games WHERE player_id = ?`,
+        [player.playerId],
+      );
+      const syncedSet = new Set(existing.results.map((r) => r.lichess_game_id));
+      return c.json({
+        username,
+        games: list.map((g) => ({
+          ...g,
+          playerRating: player.zenMode ? null : g.playerRating,
+          opponentRating: player.zenMode ? null : g.opponentRating,
+          synced: syncedSet.has(g.id),
+        })),
+      });
+    } catch (err) {
+      return c.json({ error: err instanceof Error ? err.message : "Failed to load Lichess games" }, 502);
+    }
+  });
+
+  app.post("/games/sync-selected", async (c) => {
+    const player = c.get("player");
+    if (!player) return c.json({ error: "Sign in required" }, 401);
+    const parsed = z
+      .object({
+        gameIds: z.array(z.string().regex(/^[a-zA-Z0-9]{8,12}$/)).min(1).max(30),
+        username: z.string().min(2).max(40).optional(),
+      })
+      .safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) return c.json({ error: "Select at least 1 valid game ID." }, 400);
+    try {
+      const fetched = await deps.lichess.fetchGamesByIds({
+        ids: parsed.data.gameIds,
+        username: parsed.data.username ?? player.lichessUsername,
+        token: player.accessToken,
+      });
+      return c.json(await syncFetchedGames(player, fetched));
+    } catch (err) {
+      return c.json({ error: err instanceof Error ? err.message : "Failed to sync selected games" }, 502);
+    }
+  });
+
+  app.post("/games/sync", async (c) => {
+    const player = c.get("player");
+    if (!player) return c.json({ error: "Sign in required" }, 401);
+    const parsed = SyncGamesSchema.safeParse(await c.req.json().catch(() => ({})));
+    if (!parsed.success) return c.json({ error: "Invalid sync payload" }, 400);
+
+    const fetched = parsed.data.games
+      ? parsed.data.games
+      : await deps.lichess.fetchUserGames({
+          username: parsed.data.username ?? player.lichessUsername,
+          max: parsed.data.max,
+          token: player.accessToken,
+        });
+
+    return c.json(await syncFetchedGames(player, fetched));
   });
 
   app.get("/games", async (c) => {
@@ -854,9 +1012,13 @@ export function createApp(deps: AppDeps) {
       lichess_game_id: string;
       buckets_json: string;
       priority_score: number;
+      opening_name: string | null;
     }>(
-      `SELECT lichess_game_id, buckets_json, priority_score
-       FROM leak_summaries WHERE player_id = ? ORDER BY priority_score DESC`,
+      `SELECT l.lichess_game_id, l.buckets_json, l.priority_score, g.opening_name
+       FROM leak_summaries l
+       LEFT JOIN games g ON g.player_id = l.player_id AND g.lichess_game_id = l.lichess_game_id
+       WHERE l.player_id = ?
+       ORDER BY l.priority_score DESC`,
       [player.playerId],
     );
     const totals = emptyLeakBuckets();
@@ -878,6 +1040,7 @@ export function createApp(deps: AppDeps) {
       fsrsCardsTracked: fsrsCount?.c ?? 0,
       topGames: rows.results.slice(0, 10).map((r) => ({
         gameId: r.lichess_game_id,
+        openingName: r.opening_name,
         priorityScore: r.priority_score,
       })),
     });
