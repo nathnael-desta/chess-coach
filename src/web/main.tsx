@@ -1233,9 +1233,18 @@ function GameReviewPage() {
   useEffect(() => {
     if (!gameQ.data) return;
     if (plyIdx === null) {
-      const firstMoment = gameQ.data.keyMoments[0];
+      const rank = (km: GameDetailMoment) => {
+        if (km.judgment === "Blunder") return km.mover === gameQ.data.game.playerColor ? 5 : 3;
+        if (km.judgment === "Mistake") return 4;
+        if (km.judgment === "Study") return km.mover === gameQ.data.game.playerColor ? 3.5 : 1;
+        if (km.judgment === "Inaccuracy") return 2;
+        return 0;
+      };
+      const bestMoment = [...gameQ.data.keyMoments].sort(
+        (a, b) => rank(b) - rank(a) || b.winPctLoss - a.winPctLoss,
+      )[0];
       const d = gameQ.data.game.deviation;
-      if (firstMoment) setPlyIdx(Math.max(0, firstMoment.ply - 1));
+      if (bestMoment) setPlyIdx(Math.max(0, bestMoment.ply - 1));
       else setPlyIdx(d.kind === "none" ? 0 : Math.max(0, d.ply - 1));
     }
     if (gameQ.data.cachedDigest) {
@@ -1438,34 +1447,34 @@ function GameReviewPage() {
 
           <section className="ledger-section">
             <div className="ledger-head">
-              <div>
+              <div className="between" style={{ width: "100%", flexWrap: "nowrap" }}>
                 <h3>Key moments</h3>
-                {activeDigest ? (
-                  <p className="muted" style={{ margin: "2px 0 0", fontSize: "0.86rem" }}>
-                    {activeDigest.summary}
-                  </p>
-                ) : digestMut.isPending ? (
-                  <p className="muted" style={{ margin: "2px 0 0", fontSize: "0.86rem" }}>
-                    Preparing calm coaching notes…
-                  </p>
-                ) : null}
+                <div className="row" style={{ gap: 8, flexWrap: "nowrap" }}>
+                  <span className={`tag ${activeDigest ? (activeDigest.source === "deterministic_template" ? "" : "good") : ""}`}>
+                    {digestMut.isPending ? "Preparing…" : activeDigest ? "Ready" : "Loading"}
+                  </span>
+                  <label className="row" style={{ fontSize: "0.78rem", color: "var(--muted)", cursor: "pointer", gap: 5, flexWrap: "nowrap", whiteSpace: "nowrap" }}>
+                    <input
+                      type="checkbox"
+                      checked={hideHints}
+                      onChange={(e) => {
+                        setHideHints(e.target.checked);
+                        setRevealedPlys([]);
+                      }}
+                    />
+                    <span>Hide best</span>
+                  </label>
+                </div>
               </div>
-              <div className="row" style={{ gap: 6 }}>
-                <span className={`tag ${activeDigest ? (activeDigest.source === "deterministic_template" ? "" : "good") : ""}`}>
-                  {digestMut.isPending ? "Preparing…" : activeDigest ? "Ready" : "Loading"}
-                </span>
-                <label className="row" style={{ fontSize: "0.78rem", color: "var(--muted)", cursor: "pointer", gap: 5 }}>
-                  <input
-                    type="checkbox"
-                    checked={hideHints}
-                    onChange={(e) => {
-                      setHideHints(e.target.checked);
-                      setRevealedPlys([]);
-                    }}
-                  />
-                  <span>Hide best</span>
-                </label>
-              </div>
+              {activeDigest ? (
+                <p className="muted" style={{ margin: "2px 0 0", fontSize: "0.86rem" }}>
+                  {activeDigest.summary}
+                </p>
+              ) : digestMut.isPending ? (
+                <p className="muted" style={{ margin: "2px 0 0", fontSize: "0.86rem" }}>
+                  Preparing calm coaching notes…
+                </p>
+              ) : null}
             </div>
 
             {activeDigest?.takeaway && (

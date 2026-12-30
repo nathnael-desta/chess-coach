@@ -611,9 +611,12 @@ export function renderMomentFallback(moment: {
   readonly facts: readonly VerifiedFact[];
 }): string {
   const parts: string[] = [];
+  const isOppDev = moment.facts.some((f) => f.code === "OPP_DEV");
   if (moment.judgment === "Study" && moment.studyExpected) {
     parts.push(
-      `Move ${moment.moveNumber} (${moment.playedSan}): outside your Study "${moment.studyChapter ?? "Study"}", which recommends ${moment.studyExpected}.`,
+      isOppDev
+        ? `Move ${moment.moveNumber} (${moment.playedSan}): opponent deviated from your Study "${moment.studyChapter ?? "Study"}" (which covers ${moment.studyExpected}).`
+        : `Move ${moment.moveNumber} (${moment.playedSan}): outside your Study "${moment.studyChapter ?? "Study"}", which recommends ${moment.studyExpected}.`,
     );
   } else {
     const lossNote = moment.winPctLoss >= 3 ? ` (-${Math.round(moment.winPctLoss)}% win chance)` : "";
