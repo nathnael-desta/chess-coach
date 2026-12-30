@@ -2,6 +2,8 @@ import { checkStudyImportResponse, type StudyImportCheck } from "../domain/study
 import type { RawLichessEval } from "../domain/deviation.js";
 import type { HumanMoveStats, SanMove } from "../domain/types.js";
 
+import type { GameDivision, RawLichessPlayerAnalysis } from "../domain/lila-scoring.js";
+
 export interface FetchedLichessGame {
   readonly id: string;
   readonly speed: string;
@@ -12,6 +14,10 @@ export interface FetchedLichessGame {
   readonly openingName: string | null;
   readonly accuracy: number | null;
   readonly analysis: readonly RawLichessEval[];
+  readonly whiteAnalysis?: RawLichessPlayerAnalysis | null;
+  readonly blackAnalysis?: RawLichessPlayerAnalysis | null;
+  readonly division?: GameDivision | null;
+  readonly clocks?: readonly number[];
 }
 
 export interface LichessPerfStat {
@@ -125,10 +131,12 @@ interface RawNdjsonGame {
   pgn?: string;
   winner?: "white" | "black";
   opening?: { name?: string };
+  division?: GameDivision;
+  clocks?: number[];
   analysis?: RawLichessEval[];
   players?: {
-    white?: { user?: { id?: string; name?: string }; aiLevel?: number; rating?: number; analysis?: { accuracy?: number } };
-    black?: { user?: { id?: string; name?: string }; aiLevel?: number; rating?: number; analysis?: { accuracy?: number } };
+    white?: { user?: { id?: string; name?: string }; aiLevel?: number; rating?: number; analysis?: RawLichessPlayerAnalysis };
+    black?: { user?: { id?: string; name?: string }; aiLevel?: number; rating?: number; analysis?: RawLichessPlayerAnalysis };
   };
 }
 
@@ -158,6 +166,10 @@ function parseNdjsonGame(g: RawNdjsonGame, lowerUsername: string): FetchedLiches
     openingName: g.opening?.name ?? null,
     accuracy: me?.analysis?.accuracy ?? null,
     analysis: g.analysis ?? [],
+    whiteAnalysis: g.players?.white?.analysis ?? null,
+    blackAnalysis: g.players?.black?.analysis ?? null,
+    division: g.division ?? null,
+    clocks: g.clocks ?? [],
   };
 }
 
@@ -323,7 +335,7 @@ export function createHttpLichessAdapter(fetchImpl: typeof fetch = fetch): Liche
       const clean = ids.filter((id) => /^[a-zA-Z0-9]{8,12}$/.test(id)).slice(0, 30);
       if (clean.length === 0) return [];
       const res = await fetchImpl(
-        `https://lichess.org/api/games/export/_ids?evals=true&opening=true&clocks=true&accuracy=true&pgnInJson=true`,
+        `https://lichess.org/api/games/export/_ids?evals=true&opening=true&clocks=true&accuracy=true&division=true&literate=false&pgnInJson=true`,
         {
           method: "POST",
           headers: authHeaders(token, {
@@ -347,7 +359,7 @@ export function createHttpLichessAdapter(fetchImpl: typeof fetch = fetch): Liche
 
     async fetchUserGames({ username, max, token }) {
       const safeMax = Math.max(1, Math.min(50, Math.floor(max)));
-      const url = `https://lichess.org/api/games/user/${encodeURIComponent(username)}?max=${safeMax}&evals=true&opening=true&clocks=true&accuracy=true&pgnInJson=true`;
+      const url = `https://lichess.org/api/games/user/${encodeURIComponent(username)}?max=${safeMax}&evals=true&opening=true&clocks=true&accuracy=true&division=true&literate=false&pgnInJson=true`;
       const res = await fetchImpl(url, {
         headers: authHeaders(token, { Accept: "application/x-ndjson" }),
       });

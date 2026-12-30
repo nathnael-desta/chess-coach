@@ -7,6 +7,8 @@ import {
   validateFen,
 } from "../domain/chess-boundary.js";
 import { findFirstDeviation, parseGamePlies, type RawLichessEval } from "../domain/deviation.js";
+import { extractKeyMoments } from "../domain/facts.js";
+import { computeGameScoreSummary, type GameDivision, type GameMetaBlob, type RawLichessPlayerAnalysis } from "../domain/lila-scoring.js";
 import { assemblePacket, renderDeterministicNote } from "../domain/evidence.js";
 import { activeMotifBackend, extractMotifsFast } from "../domain/blood-motifs.js";
 import {
@@ -29,7 +31,15 @@ import type {
   StudyAnnotation,
 } from "../domain/types.js";
 import type { Card } from "ts-fsrs";
-import { generateGroundedCoaching } from "./ai.js";
+import {
+  BYO_GOOGLE_MODELS,
+  BYO_MODEL_CATALOG,
+  generateGameDigest,
+  generateGroundedCoaching,
+  resolveWorkersAiModel,
+  testGoogleApiKey,
+  type GameDigestPayload,
+} from "./ai.js";
 import {
   createAuthForRequest,
   createPlayerSession,
@@ -42,6 +52,7 @@ import type { AppConfig, KvLike, SqlStore, WorkersAiBinding } from "./env.js";
 import { LICHESS_USER_AGENT, type LichessAdapter } from "./lichess.js";
 
 const SESSION_COOKIE = "chess_coach_session";
+const DIGEST_DSL_VERSION = "v1";
 
 export interface AppDeps {
   readonly store: SqlStore;
@@ -61,6 +72,21 @@ const ImportStudySchema = z.object({
   studyId: z.string().min(1).max(64),
   title: z.string().min(1).max(120).optional(),
   pgn: z.string().min(1).optional(),
+});
+
+const RawPlayerAnalysisSchema = z.object({
+  accuracy: z.number().optional(),
+  acpl: z.number().optional(),
+  inaccuracy: z.number().optional(),
+  mistake: z.number().optional(),
+  blunder: z.number().optional(),
+  phases: z
+    .object({
+      opening: z.number().optional(),
+      middlegame: z.number().optional(),
+      endgame: z.number().optional(),
+    })
+    .optional(),
 });
 
 const SyncGamesSchema = z.object({
@@ -84,9 +110,21 @@ const SyncGamesSchema = z.object({
               eval: z.number().optional(),
               cp: z.number().optional(),
               mate: z.number().optional(),
+              best: z.string().optional(),
+              variation: z.string().optional(),
+              judgment: z
+                .object({
+                  name: z.string().optional(),
+                  comment: z.string().optional(),
+                })
+                .optional(),
             }),
           )
           .default([]),
+        whiteAnalysis: RawPlayerAnalysisSchema.nullable().optional(),
+        blackAnalysis: RawPlayerAnalysisSchema.nullable().optional(),
+        division: z.object({ middle: z.number().optional(), end: z.number().optional() }).nullable().optional(),
+        clocks: z.array(z.number()).optional(),
       }),
     )
     .optional(),
@@ -117,6 +155,18 @@ const CoachRequestSchema = z.object({
   gameId: z.string().min(1),
   question: z.string().max(400).nullable().default(null),
   byoGoogleApiKey: z.string().min(10).nullable().default(null),
+  byoModel: z.enum(BYO_GOOGLE_MODELS).nullable().optional(),
+});
+
+const DigestRequestSchema = z.object({
+  byoGoogleApiKey: z.string().min(10).nullable().optional(),
+  byoModel: z.enum(BYO_GOOGLE_MODELS).nullable().optional(),
+  forceRefresh: z.boolean().optional(),
+});
+
+const TestKeySchema = z.object({
+  apiKey: z.string().min(10).max(200),
+  model: z.enum(BYO_GOOGLE_MODELS).optional(),
 });
 
 const WritebackSchema = z.object({
@@ -192,6 +242,8 @@ export function createApp(deps: AppDeps) {
       service: "chess-coach",
       env: deps.config.APP_ENV,
       aiDefault: deps.ai ? "cloudflare_workers_ai" : "deterministic_template",
+      workersAiModel: resolveWorkersAiModel(deps.config.WORKERS_AI_MODEL),
+      byoModelCatalog: BYO_MODEL_CATALOG,
       motifBackend: activeMotifBackend(),
       devAuthEnabled: deps.config.DEV_AUTH_BYPASS === "true" && deps.config.APP_ENV !== "production",
     }),
@@ -496,6 +548,10 @@ export function createApp(deps: AppDeps) {
       readonly openingName: string | null;
       readonly accuracy: number | null;
       readonly analysis: readonly RawLichessEval[];
+      readonly whiteAnalysis?: RawLichessPlayerAnalysis | null;
+      readonly blackAnalysis?: RawLichessPlayerAnalysis | null;
+      readonly division?: GameDivision | null;
+      readonly clocks?: readonly number[];
     }[],
   ) {
     const repMap = await loadRepertoireMap(deps.store, player.playerId);
@@ -505,21 +561,28 @@ export function createApp(deps: AppDeps) {
 
     for (const g of fetched) {
       if (g.playerRating) ratings.push(g.playerRating);
-      const plies = parseGamePlies({ pgn: g.pgn, analysis: g.analysis });
+      const plies = parseGamePlies({ pgn: g.pgn, analysis: g.analysis, clocks: g.clocks });
       const deviation = findFirstDeviation({
         moves: plies,
         repertoire: repMap,
         playerColor: g.playerColor,
       });
+      const meta: GameMetaBlob = {
+        whiteAnalysis: g.whiteAnalysis ?? null,
+        blackAnalysis: g.blackAnalysis ?? null,
+        division: g.division ?? null,
+        clocks: g.clocks ?? [],
+      };
 
       await deps.store.run(
         `INSERT INTO games
-         (id, player_id, lichess_game_id, player_color, player_rating, speed, played_at, pgn, analysis_json, opening_name, accuracy, deviation_json)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         (id, player_id, lichess_game_id, player_color, player_rating, speed, played_at, pgn, analysis_json, opening_name, accuracy, deviation_json, meta_json)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(player_id, lichess_game_id) DO UPDATE SET
            analysis_json = excluded.analysis_json,
            accuracy = excluded.accuracy,
-           deviation_json = excluded.deviation_json`,
+           deviation_json = excluded.deviation_json,
+           meta_json = excluded.meta_json`,
         [
           `${player.playerId}:${g.id}`,
           player.playerId,
@@ -533,6 +596,7 @@ export function createApp(deps: AppDeps) {
           g.openingName,
           g.accuracy,
           JSON.stringify(deviation),
+          JSON.stringify(meta),
         ],
       );
 
@@ -838,6 +902,31 @@ export function createApp(deps: AppDeps) {
     });
   });
 
+  async function computeStudyRevision(playerId: string): Promise<string> {
+    const row = await deps.store.first<{ max_sync: number | null; cnt: number }>(
+      `SELECT MAX(synced_at) as max_sync, COUNT(*) as cnt FROM studies WHERE player_id = ?`,
+      [playerId],
+    );
+    return `${row?.cnt ?? 0}:${row?.max_sync ?? 0}`;
+  }
+
+  function makeDigestCacheKey(args: {
+    readonly model: string;
+    readonly studyRev: string;
+    readonly analysisLen: number;
+  }): string {
+    return `${DIGEST_DSL_VERSION}|${args.model}|s=${args.studyRev}|a=${args.analysisLen}`;
+  }
+
+  function parseGameMeta(raw: string | null | undefined): GameMetaBlob | null {
+    if (!raw) return null;
+    try {
+      return JSON.parse(raw) as GameMetaBlob;
+    } catch {
+      return null;
+    }
+  }
+
   app.get("/games/:id", async (c) => {
     const player = c.get("player");
     if (!player) return c.json({ error: "Sign in required" }, 401);
@@ -853,8 +942,9 @@ export function createApp(deps: AppDeps) {
       opening_name: string | null;
       accuracy: number | null;
       deviation_json: string;
+      meta_json: string | null;
     }>(
-      `SELECT lichess_game_id, player_color, player_rating, speed, played_at, pgn, analysis_json, opening_name, accuracy, deviation_json
+      `SELECT lichess_game_id, player_color, player_rating, speed, played_at, pgn, analysis_json, opening_name, accuracy, deviation_json, meta_json
        FROM games WHERE player_id = ? AND lichess_game_id = ?`,
       [player.playerId, gameId],
     );
@@ -875,25 +965,41 @@ export function createApp(deps: AppDeps) {
       [player.playerId, gameId],
     );
 
-    const plies = parseGamePlies({
-      pgn: row.pgn,
-      analysis: JSON.parse(row.analysis_json) as RawLichessEval[],
-    });
+    const rawAnalysis = JSON.parse(row.analysis_json) as RawLichessEval[];
+    const meta = parseGameMeta(row.meta_json);
+    const plies = parseGamePlies({ pgn: row.pgn, analysis: rawAnalysis, clocks: meta?.clocks });
+    const deviation = JSON.parse(row.deviation_json) as Deviation;
+    const playerColor = row.player_color === "black" ? "black" : "white";
+    const scoreSummary = computeGameScoreSummary({ plies, meta });
+    const keyMoments = extractKeyMoments({ plies, playerColor, deviation, maxMoments: 5 });
     const packet = packetRow ? (JSON.parse(packetRow.packet_json) as EvidencePacket) : null;
+
+    const latestDigestRow = await deps.store.first<{ digest_json: string; cache_key: string; created_at: number }>(
+      `SELECT digest_json, cache_key, created_at FROM game_digests
+       WHERE player_id = ? AND lichess_game_id = ? ORDER BY created_at DESC LIMIT 1`,
+      [player.playerId, gameId],
+    );
+    const studyRev = await computeStudyRevision(player.playerId);
+    const isFreshCache =
+      latestDigestRow && latestDigestRow.cache_key.includes(`|s=${studyRev}|a=${rawAnalysis.length}`);
 
     return c.json({
       game: {
         id: row.lichess_game_id,
-        playerColor: row.player_color,
+        playerColor,
         playerRating: player.zenMode ? null : row.player_rating,
         speed: row.speed,
         playedAt: row.played_at,
         openingName: row.opening_name,
         accuracy: row.accuracy,
-        deviation: JSON.parse(row.deviation_json) as Deviation,
+        hasLichessAnalysis: rawAnalysis.length > 0,
+        deviation,
         pgn: row.pgn,
         plies,
       },
+      scoreSummary,
+      keyMoments,
+      cachedDigest: isFreshCache ? (JSON.parse(latestDigestRow.digest_json) as GameDigestPayload) : null,
       evidencePacket: packet,
       deterministicNote: packet ? renderDeterministicNote(packet) : null,
       coachingNotes: notesRows.results.map((n) => ({
@@ -903,6 +1009,177 @@ export function createApp(deps: AppDeps) {
         createdAt: n.created_at,
       })),
     });
+  });
+
+  app.post("/games/:id/digest", async (c) => {
+    const player = c.get("player");
+    if (!player) return c.json({ error: "Sign in required" }, 401);
+    const gameId = c.req.param("id");
+    const parsed = DigestRequestSchema.safeParse(await c.req.json().catch(() => ({})));
+    if (!parsed.success) return c.json({ error: "Invalid digest request" }, 400);
+
+    const row = await deps.store.first<{
+      lichess_game_id: string;
+      player_color: string;
+      player_rating: number | null;
+      speed: string;
+      pgn: string;
+      analysis_json: string;
+      opening_name: string | null;
+      deviation_json: string;
+      meta_json: string | null;
+    }>(
+      `SELECT lichess_game_id, player_color, player_rating, speed, pgn, analysis_json, opening_name, deviation_json, meta_json
+       FROM games WHERE player_id = ? AND lichess_game_id = ?`,
+      [player.playerId, gameId],
+    );
+    if (!row) return c.json({ error: "Game not found" }, 404);
+
+    const rawAnalysis = JSON.parse(row.analysis_json) as RawLichessEval[];
+    const studyRev = await computeStudyRevision(player.playerId);
+    const activeModel = parsed.data.byoGoogleApiKey
+      ? parsed.data.byoModel ?? "gemma-4-31b-it"
+      : resolveWorkersAiModel(deps.config.WORKERS_AI_MODEL);
+    const cacheKey = makeDigestCacheKey({
+      model: activeModel,
+      studyRev,
+      analysisLen: rawAnalysis.length,
+    });
+
+    if (!parsed.data.forceRefresh) {
+      const hit = await deps.store.first<{ digest_json: string }>(
+        `SELECT digest_json FROM game_digests WHERE player_id = ? AND lichess_game_id = ? AND cache_key = ?`,
+        [player.playerId, gameId, cacheKey],
+      );
+      if (hit) {
+        return c.json({
+          cacheHit: true,
+          digest: JSON.parse(hit.digest_json) as GameDigestPayload,
+        });
+      }
+    }
+
+    const meta = parseGameMeta(row.meta_json);
+    const plies = parseGamePlies({ pgn: row.pgn, analysis: rawAnalysis, clocks: meta?.clocks });
+    const deviation = JSON.parse(row.deviation_json) as Deviation;
+    const playerColor = row.player_color === "black" ? "black" : "white";
+    const scoreSummary = computeGameScoreSummary({ plies, meta });
+    const keyMoments = extractKeyMoments({ plies, playerColor, deviation, maxMoments: 5 });
+
+    const digest = await generateGameDigest({
+      context: {
+        speed: row.speed,
+        playerColor,
+        playerRating: player.zenMode ? null : row.player_rating,
+        openingName: row.opening_name,
+        scoreSummary,
+        moments: keyMoments,
+        explorerAvailable: false,
+      },
+      config: deps.config,
+      ai: deps.ai,
+      byoGoogleApiKey: parsed.data.byoGoogleApiKey ?? null,
+      byoModel: parsed.data.byoModel ?? null,
+      sessionAffinity: `chess-coach-digest-${DIGEST_DSL_VERSION}`,
+      fetchImpl: deps.fetchImpl,
+    });
+
+    // Only cache real AI results or deterministic fallback with analysis present.
+    if (digest.source !== "deterministic_template" || rawAnalysis.length > 0) {
+      await deps.store.run(
+        `INSERT INTO game_digests (player_id, lichess_game_id, cache_key, digest_json, model, source, neurons_est, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(player_id, lichess_game_id, cache_key) DO UPDATE SET
+           digest_json = excluded.digest_json,
+           model = excluded.model,
+           source = excluded.source,
+           neurons_est = excluded.neurons_est,
+           created_at = excluded.created_at`,
+        [
+          player.playerId,
+          gameId,
+          cacheKey,
+          JSON.stringify(digest),
+          digest.model,
+          digest.source,
+          digest.estimatedNeurons,
+          Date.now(),
+        ],
+      );
+    }
+
+    return c.json({ cacheHit: false, digest });
+  });
+
+  app.post("/ai/test-key", async (c) => {
+    const player = c.get("player");
+    if (!player) return c.json({ error: "Sign in required" }, 401);
+    const parsed = TestKeySchema.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) return c.json({ ok: false, message: "Paste a valid Google AI Studio key first." }, 400);
+    const result = await testGoogleApiKey({
+      apiKey: parsed.data.apiKey,
+      model: parsed.data.model ?? "gemma-4-31b-it",
+      config: deps.config,
+      fetchImpl: deps.fetchImpl,
+    });
+    return c.json(result, result.ok ? 200 : 400);
+  });
+
+  app.get("/tablebase", async (c) => {
+    const player = c.get("player");
+    if (!player) return c.json({ error: "Sign in required" }, 401);
+    const rawFen = c.req.query("fen") ?? "";
+    const validated = validateFen(rawFen);
+    if (typeof validated !== "string") return c.json({ error: validated.error }, 400);
+    const pieces = (validated.split(" ")[0] ?? "").match(/[pnbrqkPNBRQK]/g)?.length ?? 32;
+    if (pieces > 7) return c.json({ available: false, reason: "More than 7 pieces" });
+
+    try {
+      const fetcher = deps.fetchImpl ?? fetch;
+      const res = await fetcher(
+        `https://tablebase.lichess.ovh/standard?fen=${encodeURIComponent(validated)}`,
+        { headers: { "User-Agent": LICHESS_USER_AGENT } },
+      );
+      if (!res.ok) return c.json({ available: false, reason: `HTTP ${res.status}` });
+      const data = (await res.json()) as {
+        category?: string;
+        dtz?: number | null;
+        dtm?: number | null;
+        moves?: { san?: string; uci?: string; category?: string; dtz?: number | null }[];
+      };
+      if (!data.category || data.category === "unknown") {
+        return c.json({ available: false, reason: "Tablebase miss" });
+      }
+      // Invert opponent POV on returned moves so caller sees side-to-move POV!
+      const invertCategory = (cat?: string): string => {
+        switch (cat) {
+          case "loss":
+            return "win";
+          case "win":
+            return "loss";
+          case "blessed-loss":
+            return "cursed-win";
+          case "cursed-win":
+            return "blessed-loss";
+          default:
+            return cat ?? "unknown";
+        }
+      };
+      return c.json({
+        available: true,
+        category: data.category,
+        dtz: data.dtz ?? null,
+        dtm: data.dtm ?? null,
+        bestMoves: (data.moves ?? []).slice(0, 3).map((m) => ({
+          san: m.san ?? null,
+          uci: m.uci ?? null,
+          category: invertCategory(m.category),
+          dtz: m.dtz ?? null,
+        })),
+      });
+    } catch {
+      return c.json({ available: false, reason: "Tablebase unreachable" });
+    }
   });
 
   app.post("/games/:id/evidence", async (c) => {
@@ -992,6 +1269,7 @@ export function createApp(deps: AppDeps) {
       config: deps.config,
       ai: deps.ai,
       byoGoogleApiKey: parsed.data.byoGoogleApiKey,
+      byoModel: parsed.data.byoModel ?? null,
       fetchImpl: deps.fetchImpl,
     });
 

@@ -7,6 +7,7 @@ export const EnvSchema = z.object({
   LICHESS_CLIENT_ID: z.string().min(1).optional(),
   LICHESS_CLIENT_SECRET: z.string().optional(),
   AI_GATEWAY_BASE_URL: z.string().url().optional(),
+  WORKERS_AI_MODEL: z.string().min(1).default("@cf/google/gemma-4-26b-a4b-it"),
   DEV_AUTH_BYPASS: z.enum(["true", "false"]).default("false"),
 });
 
@@ -52,6 +53,7 @@ export interface WorkerBindings {
   LICHESS_CLIENT_ID?: string;
   LICHESS_CLIENT_SECRET?: string;
   AI_GATEWAY_BASE_URL?: string;
+  WORKERS_AI_MODEL?: string;
   DEV_AUTH_BYPASS?: string;
 }
 
