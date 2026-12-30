@@ -150,10 +150,31 @@ function AppLayout() {
   );
 }
 
+function useHealth() {
+  return useQuery({
+    queryKey: ["health"],
+    staleTime: 60_000,
+    queryFn: () =>
+      apiJson<{
+        ok: boolean;
+        env: string;
+        aiDefault: string;
+        motifBackend?: string;
+        devAuthEnabled: boolean;
+      }>("/api/health"),
+  });
+}
+
 function SignInCard() {
   const qc = useQueryClient();
+  const health = useHealth();
   const [username, setUsername] = useState("local-player");
   const [canWriteStudy, setCanWriteStudy] = useState(true);
+  const authError = useMemo(() => {
+    if (typeof window === "undefined") return null;
+    return new URLSearchParams(window.location.search).get("authError");
+  }, []);
+
   const login = useMutation({
     mutationFn: () =>
       apiJson("/api/auth/dev-login", {
@@ -163,12 +184,73 @@ function SignInCard() {
     onSuccess: () => qc.invalidateQueries(),
   });
 
+  if (health.isLoading) {
+    return (
+      <section className="card">
+        <h2>Sign in to start</h2>
+        <p className="muted">Checking sign-in options...</p>
+      </section>
+    );
+  }
+
+  const devMode = health.data?.devAuthEnabled === true;
+
+  if (!devMode) {
+    const startHref = `/api/auth/lichess/start?write=${canWriteStudy ? "1" : "0"}`;
+    return (
+      <section className="card">
+        <h2>Sign in with Lichess</h2>
+        <p className="muted">
+          Connect securely using Lichess OAuth2 PKCE. Your password is never shared with this app.
+        </p>
+        <div style={{ display: "grid", gap: 10 }}>
+          <label className="row" style={{ cursor: "pointer", flexWrap: "nowrap", alignItems: "flex-start" }}>
+            <input
+              type="checkbox"
+              checked={canWriteStudy}
+              onChange={(e) => setCanWriteStudy(e.target.checked)}
+              style={{ width: "auto", marginTop: 3 }}
+            />
+            <span className="muted">Allow optional study:write (uncheck for read-only mode)</span>
+          </label>
+          <a
+            href={startHref}
+            style={{
+              display: "inline-flex",
+              alignItems: "center",
+              justifyContent: "center",
+              minHeight: 44,
+              padding: "10px 14px",
+              borderRadius: 8,
+              background: "var(--accent)",
+              color: "#071320",
+              fontWeight: 600,
+              fontSize: "0.92rem",
+              textDecoration: "none",
+            }}
+          >
+            Sign in with Lichess
+          </a>
+          {authError && <p className="badge bad">Lichess sign-in error: {authError}</p>}
+          {health.data?.motifBackend && (
+            <p className="muted" style={{ fontSize: "0.75rem", margin: 0 }}>
+              Engine: SF19 Lite WASM · Motifs: {health.data.motifBackend} · AI:{" "}
+              {health.data.aiDefault === "cloudflare_workers_ai" ? "Workers AI (free tier)" : "Deterministic"}
+            </p>
+          )}
+        </div>
+      </section>
+    );
+  }
+
   return (
     <section className="card">
-      <h2>Sign in to start</h2>
+      <div className="between">
+        <h2>Sign in to start</h2>
+        <span className="badge warn">Local dev</span>
+      </div>
       <p className="muted">
-        Production uses Lichess OAuth2 PKCE (Better Auth). In local dev, create an isolated test
-        session below.
+        Local development mode is enabled. Create an isolated test session below.
       </p>
       <div style={{ display: "grid", gap: 8 }}>
         <label>
