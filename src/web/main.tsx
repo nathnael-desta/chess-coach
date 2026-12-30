@@ -117,10 +117,10 @@ const BYO_MODEL_STORAGE = "chess_coach_byo_google_model";
 const BYO_PERSIST_STORAGE = "chess_coach_byo_persist";
 
 const BYO_MODELS_UI = [
-  { id: "gemini-3.5-flash-lite", label: "Gemini 3.5 Flash Lite · 500/day (fastest & reliable)" },
-  { id: "gemma-4-31b-it", label: "Gemma 4 31B · 14.4K/day (can hit 503 spikes)" },
-  { id: "gemma-4-26b-a4b-it", label: "Gemma 4 26B MoE · 14.4K/day (can hit 503 spikes)" },
-  { id: "gemini-4-hydrogen", label: "Gemini 4 Hydrogen · 20/day (deep dive)" },
+  { id: "gemini-3.5-flash-lite", label: "Gemini 3.5 Flash Lite · 500/day" },
+  { id: "gemma-4-31b-it", label: "Gemma 4 31B · 14.4K/day" },
+  { id: "gemma-4-26b-a4b-it", label: "Gemma 4 26B MoE · 14.4K/day" },
+  { id: "gemini-4-hydrogen", label: "Gemini 4 Hydrogen · 20/day" },
 ] as const;
 
 function readByoPrefs(): { key: string; model: string; remember: boolean } {

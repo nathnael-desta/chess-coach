@@ -52,9 +52,9 @@ export interface ByoModelMeta {
 }
 
 export const BYO_MODEL_CATALOG: readonly ByoModelMeta[] = [
-  { id: "gemma-4-31b-it", label: "Gemma 4 31B", rpm: 30, tpm: "16K", rpd: "14.4K", note: "Best free daily choice" },
-  { id: "gemma-4-26b-a4b-it", label: "Gemma 4 26B MoE", rpm: 30, tpm: "16K", rpd: "14.4K", note: "Faster MoE" },
-  { id: "gemini-3.5-flash-lite", label: "Gemini 3.5 Flash Lite", rpm: 15, tpm: "250K", rpd: "500", note: "Large context backup" },
+  { id: "gemini-3.5-flash-lite", label: "Gemini 3.5 Flash Lite", rpm: 15, tpm: "250K", rpd: "500", note: "Fastest & most reliable (live tested)" },
+  { id: "gemma-4-31b-it", label: "Gemma 4 31B", rpm: 30, tpm: "16K", rpd: "14.4K", note: "High daily cap (may hit 503 spikes)" },
+  { id: "gemma-4-26b-a4b-it", label: "Gemma 4 26B MoE", rpm: 30, tpm: "16K", rpd: "14.4K", note: "Faster MoE (may hit 503 spikes)" },
   { id: "gemini-4-hydrogen", label: "Gemini 4 Hydrogen", rpm: 5, tpm: "250K", rpd: "20", note: "Deep dive only (20/day)" },
 ];
 
