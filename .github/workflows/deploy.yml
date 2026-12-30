@@ -1,0 +1,45 @@
+name: Deploy to Cloudflare (via Infisical)
+
+on:
+  workflow_dispatch:
+    inputs:
+      env_slug:
+        description: "Infisical environment slug"
+        required: true
+        default: "prod"
+      secret_path:
+        description: "Infisical folder path"
+        required: true
+        default: "/"
+
+permissions:
+  contents: read
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run verify
+
+      - name: Fetch Cloudflare & app secrets from Infisical
+        uses: Infisical/secrets-action@v1.0.18
+        with:
+          method: universal
+          client-id: ${{ secrets.INFISICAL_CLIENT_ID }}
+          client-secret: ${{ secrets.INFISICAL_CLIENT_SECRET }}
+          project-id: ${{ vars.INFISICAL_PROJECT_ID }}
+          env-slug: ${{ inputs.env_slug }}
+          secret-path: ${{ inputs.secret_path }}
+          export-type: env
+
+      - name: Deploy Worker + static assets
+        run: npx wrangler deploy
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ env.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ env.CLOUDFLARE_ACCOUNT_ID }}
