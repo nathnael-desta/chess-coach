@@ -15,6 +15,9 @@ import { runStockfishInBrowser } from "./engine/stockfish-worker.js";
 import { ActivityIcon, BookIcon, BrandIcon, GamesIcon, TargetIcon } from "./icons.js";
 import "./index.css";
 
+const HERO_FEN = "rnbqk2r/ppppppbp/5np1/8/1PP5/4P3/PB1P1PPP/RN1QKBNR b KQkq - 0 4";
+const HERO_SHAPES = ["Gc4d5", "Gb2g7"];
+
 const SAMPLE_STUDY_PGN = `[Event "Polish & QGD Sample Repertoire"]
 [ChapterId "ch-polish-1"]
 [ChapterName "Polish vs KID Ideas"]
@@ -92,8 +95,21 @@ async function apiJson<T>(url: string, init?: RequestInit): Promise<T> {
 
 function formatShortDate(ms: number): string {
   if (!ms) return "";
-  const d = new Date(ms);
-  return d.toLocaleDateString(undefined, { month: "short", day: "numeric" });
+  return new Date(ms).toLocaleDateString(undefined, { month: "short", day: "numeric" });
+}
+
+const PERF_LABELS: Record<string, string> = {
+  rapid: "Rapid",
+  blitz: "Blitz",
+  bullet: "Bullet",
+  ultraBullet: "UltraBullet",
+  classical: "Classical",
+  correspondence: "Correspondence",
+  puzzle: "Puzzles",
+};
+
+function formatPerfName(perf: string): string {
+  return PERF_LABELS[perf] ?? (perf ? perf[0]!.toUpperCase() + perf.slice(1) : perf);
 }
 
 function useSession() {
@@ -172,33 +188,35 @@ function AppLayout() {
           <NavItems />
         </nav>
 
-        <div className="row" style={{ flexWrap: "nowrap" }}>
+        <div className="topbar-account">
           {session.data?.signedIn && session.data.player ? (
             <>
-              <span className="badge good">
+              <span className="tag good tabular">
                 {session.data.player.lichessUsername}
                 {!session.data.player.zenMode && session.data.player.inferredElo
-                  ? ` · ${session.data.player.inferredElo}`
+                  ? ` ${session.data.player.inferredElo}`
                   : ""}
               </span>
-              {!session.data.player.canWriteStudy && <span className="badge warn">Read-only</span>}
+              {!session.data.player.canWriteStudy && <span className="tag warn">Read-only</span>}
               <button className="ghost sm" onClick={() => logout.mutate()}>
                 Sign out
               </button>
             </>
           ) : (
-            <span className="badge">Signed out</span>
+            <span className="tag">Signed out</span>
           )}
         </div>
       </header>
 
-      <main className="reveal">
+      <main>
         <Outlet />
       </main>
 
-      <nav className="mobile-nav" aria-label="Mobile navigation">
-        <NavItems />
-      </nav>
+      {session.data?.signedIn && (
+        <nav className="mobile-nav" aria-label="Mobile navigation">
+          <NavItems />
+        </nav>
+      )}
     </div>
   );
 }
@@ -224,11 +242,8 @@ function SignInCard() {
 
   if (health.isLoading) {
     return (
-      <div className="welcome-wrap">
-        <section className="surface">
-          <h2>Checking sign-in…</h2>
-          <p className="muted" style={{ marginBottom: 0 }}>Connecting to Chess Coach.</p>
-        </section>
+      <div className="welcome-grid">
+        <p className="muted">Connecting to Chess Coach…</p>
       </div>
     );
   }
@@ -238,15 +253,27 @@ function SignInCard() {
   if (!devMode) {
     const startHref = `/api/auth/lichess/start?write=${canWriteStudy ? "1" : "0"}`;
     return (
-      <div className="welcome-wrap reveal">
-        <div className="welcome-emblem"><BrandIcon /></div>
-        <h1 className="welcome-title">Ground every game in your own repertoire.</h1>
-        <p className="welcome-copy">
-          Browse your Lichess activity, pick Studies and games with one tap, and get accurate
-          feedback backed by Stockfish 19 Lite and verbatim Study notes.
-        </p>
-        <section className="surface">
-          <div style={{ display: "grid", gap: 12 }}>
+      <div className="welcome-grid">
+        <div className="welcome-board-col hero-board-wrap">
+          <div className="board-pedestal">
+            <BoardView fen={HERO_FEN} orientation="white" shapes={HERO_SHAPES} />
+            <div className="study-caption">
+              &ldquo;Clamp d5 and prepare Nf3 + d4 while keeping the b2 bishop strong on the long diagonal.&rdquo;
+              <span className="study-caption-moves">1. b4 g6 2. Bb2 Nf6 3. e3 Bg7 4. c4</span>
+            </div>
+          </div>
+        </div>
+
+        <div className="welcome-copy-col">
+          <h1 className="welcome-title">Your games, checked against your own studies.</h1>
+          <p className="welcome-copy">
+            Pick recent Lichess games and Studies directly in the app. See the exact move where a game left
+            your preparation, read your own Study note verbatim, and analyze critical positions.
+          </p>
+          <div style={{ display: "grid", gap: 14, maxWidth: 380 }}>
+            <a href={startHref} className="btn-link" style={{ width: "100%" }}>
+              Sign in with Lichess
+            </a>
             <label className="row" style={{ cursor: "pointer", flexWrap: "nowrap", alignItems: "flex-start" }}>
               <input
                 type="checkbox"
@@ -255,35 +282,34 @@ function SignInCard() {
                 style={{ marginTop: 2 }}
               />
               <span className="muted">
-                Allow optional <span className="mono">study:write</span> (uncheck for read-only mode)
+                Allow editing my Lichess Studies (uncheck for read-only mode)
               </span>
             </label>
-            <a href={startHref} className="btn-link" style={{ width: "100%" }}>
-              Sign in with Lichess
-            </a>
-            {authError && <p className="badge bad">Lichess sign-in error: {authError}</p>}
+            {authError && (
+              <p className="tag bad wrap-tag">Lichess sign-in could not finish ({authError}). Try again.</p>
+            )}
           </div>
-          <div className="welcome-meta">
-            <span>SF19 Lite WASM</span>
-            <span>{health.data?.motifBackend ?? "blood-wasm-v3"}</span>
-            <span>{health.data?.aiDefault === "cloudflare_workers_ai" ? "Workers AI (free)" : "Deterministic"}</span>
-          </div>
-        </section>
+        </div>
       </div>
     );
   }
 
   return (
-    <div className="welcome-wrap reveal">
-      <div className="welcome-emblem"><BrandIcon /></div>
-      <h1 className="welcome-title">Chess Coach Studio</h1>
-      <p className="welcome-copy">Local development mode is active. Start a test session to explore.</p>
-      <section className="surface">
-        <div className="between" style={{ marginBottom: 12 }}>
-          <h3>Local test session</h3>
-          <span className="badge warn">Dev</span>
+    <div className="welcome-grid">
+      <div className="welcome-board-col hero-board-wrap">
+        <div className="board-pedestal">
+          <BoardView fen={HERO_FEN} orientation="white" shapes={HERO_SHAPES} />
+          <div className="study-caption">
+            &ldquo;Clamp d5 and prepare Nf3 + d4 while keeping the b2 bishop strong on the long diagonal.&rdquo;
+            <span className="study-caption-moves">1. b4 g6 2. Bb2 Nf6 3. e3 Bg7 4. c4</span>
+          </div>
         </div>
-        <div style={{ display: "grid", gap: 10 }}>
+      </div>
+
+      <div className="welcome-copy-col">
+        <h1 className="welcome-title">Local test session</h1>
+        <p className="welcome-copy">Development mode is running locally. Enter any Lichess username to preview.</p>
+        <div style={{ display: "grid", gap: 12, maxWidth: 360 }}>
           <label>
             <span className="muted">Lichess username</span>
             <input
@@ -299,14 +325,14 @@ function SignInCard() {
               onChange={(e) => setCanWriteStudy(e.target.checked)}
               style={{ marginTop: 2 }}
             />
-            <span className="muted">Allow optional study:write (uncheck for read-only mode)</span>
+            <span className="muted">Allow editing my Lichess Studies (uncheck for read-only mode)</span>
           </label>
           <button onClick={() => login.mutate()} disabled={login.isPending}>
-            {login.isPending ? "Signing in…" : "Sign in (Local Dev Session)"}
+            {login.isPending ? "Signing in…" : "Start session"}
           </button>
-          {login.error && <p className="badge bad">{login.error.message}</p>}
+          {login.error && <p className="tag bad wrap-tag">{login.error.message}</p>}
         </div>
-      </section>
+      </div>
     </div>
   );
 }
@@ -346,6 +372,7 @@ function GamesPage() {
   const [view, setView] = useState<"browse" | "synced">("browse");
   const [perfType, setPerfType] = useState<"all" | "rapid" | "blitz" | "bullet" | "classical">("all");
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  const [importNotice, setImportNotice] = useState<string | null>(null);
 
   const syncedQ = useQuery({
     queryKey: ["games"],
@@ -364,13 +391,14 @@ function GamesPage() {
       ),
   });
 
-  const syncSelected = useMutation({
+  const importSelected = useMutation({
     mutationFn: (gameIds: string[]) =>
       apiJson<{ ok: boolean; syncedCount: number; fsrsRecorded: number }>("/api/games/sync-selected", {
         method: "POST",
         body: JSON.stringify({ gameIds }),
       }),
-    onSuccess: () => {
+    onSuccess: (res) => {
+      setImportNotice(`Imported ${res.syncedCount} game${res.syncedCount === 1 ? "" : "s"}.`);
       setSelectedIds([]);
       setView("synced");
       qc.invalidateQueries({ queryKey: ["games"] });
@@ -380,13 +408,14 @@ function GamesPage() {
     },
   });
 
-  const syncSample = useMutation({
+  const loadSample = useMutation({
     mutationFn: () =>
       apiJson<{ ok: boolean; syncedCount: number; fsrsRecorded: number }>("/api/games/sync", {
         method: "POST",
         body: JSON.stringify({ games: SAMPLE_GAMES }),
       }),
-    onSuccess: () => {
+    onSuccess: (res) => {
+      setImportNotice(`Loaded ${res.syncedCount} sample games.`);
       setView("synced");
       qc.invalidateQueries({ queryKey: ["games"] });
       qc.invalidateQueries({ queryKey: ["leaks"] });
@@ -396,36 +425,42 @@ function GamesPage() {
 
   if (!session.data?.signedIn) return <SignInCard />;
 
+  const remoteGames = remoteQ.data?.games ?? [];
+  const allSelected = remoteGames.length > 0 && selectedIds.length === remoteGames.length;
   const toggleId = (id: string) =>
     setSelectedIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
 
-  const remoteGames = remoteQ.data?.games ?? [];
-  const allSelected = remoteGames.length > 0 && selectedIds.length === remoteGames.length;
-
   return (
-    <div className="reveal">
+    <div>
       <div className="page-head">
         <div>
           <h1 className="page-title">Games</h1>
-          <p className="page-sub">
-            Pick games from your Lichess history or open a synced game to review against your Studies.
-          </p>
-        </div>
-        <div className="segmented" role="tablist" aria-label="Game view">
-          <button
-            className={`seg-btn ${view === "browse" ? "active" : ""}`}
-            onClick={() => setView("browse")}
-          >
-            Browse Lichess
-          </button>
-          <button
-            className={`seg-btn ${view === "synced" ? "active" : ""}`}
-            onClick={() => setView("synced")}
-          >
-            Synced ({syncedQ.data?.games.length ?? 0})
-          </button>
+          <p className="page-sub">Choose games from Lichess to check against your Studies.</p>
         </div>
       </div>
+
+      <div className="tab-strip" role="tablist">
+        <button
+          role="tab"
+          aria-selected={view === "browse"}
+          className={`tab-btn ${view === "browse" ? "active" : ""}`}
+          onClick={() => setView("browse")}
+        >
+          From Lichess
+        </button>
+        <button
+          role="tab"
+          aria-selected={view === "synced"}
+          className={`tab-btn ${view === "synced" ? "active" : ""}`}
+          onClick={() => setView("synced")}
+        >
+          Imported ({syncedQ.data?.games.length ?? 0})
+        </button>
+      </div>
+
+      {importNotice && (
+        <p className="tag good" style={{ marginBottom: 14 }}>{importNotice}</p>
+      )}
 
       {view === "browse" && (
         <>
@@ -440,7 +475,7 @@ function GamesPage() {
                     setSelectedIds([]);
                   }}
                 >
-                  {p === "all" ? "All" : p[0]!.toUpperCase() + p.slice(1)}
+                  {p === "all" ? "All" : formatPerfName(p)}
                 </button>
               ))}
             </div>
@@ -449,174 +484,164 @@ function GamesPage() {
                 className="ghost sm"
                 onClick={() => setSelectedIds(allSelected ? [] : remoteGames.map((g) => g.id))}
               >
-                {allSelected ? "Clear all" : "Select all"}
+                {allSelected ? "Clear selection" : "Select all"}
               </button>
             )}
           </div>
 
-          <section className="surface-tight">
-            {remoteQ.isLoading && (
-              <>
-                <div className="skeleton" />
-                <div className="skeleton" />
-                <div className="skeleton" />
-              </>
-            )}
-            {remoteQ.error && (
-              <div style={{ padding: 18 }}>
-                <p className="badge bad">{remoteQ.error.message}</p>
-                <p className="muted" style={{ marginBottom: 0 }}>
-                  Tip: sign in with Lichess to browse your live history, or load sample games below.
+          <section className="ledger-section">
+            <div className="ledger-list">
+              {remoteQ.isLoading && (
+                <>
+                  <div className="skeleton" />
+                  <div className="skeleton" />
+                  <div className="skeleton" />
+                </>
+              )}
+              {remoteQ.error && (
+                <div style={{ padding: "18px 0" }}>
+                  <p className="tag bad wrap-tag">{remoteQ.error.message}</p>
+                  <p className="muted" style={{ marginBottom: 0 }}>
+                    Sign in with Lichess to browse your live games, or load sample games below.
+                  </p>
+                </div>
+              )}
+              {!remoteQ.isLoading && !remoteQ.error && remoteGames.length === 0 && (
+                <p className="muted">
+                  No recent {perfType === "all" ? "" : `${formatPerfName(perfType)} `}games found. Pick another speed filter above.
                 </p>
-              </div>
-            )}
-            {!remoteQ.isLoading && !remoteQ.error && remoteGames.length === 0 && (
-              <div style={{ padding: 18 }}>
-                <p className="muted" style={{ margin: 0 }}>No recent {perfType === "all" ? "" : perfType} games found.</p>
-              </div>
-            )}
-            {remoteGames.map((g) => {
-              const checked = selectedIds.includes(g.id);
-              return (
-                <div
-                  key={g.id}
-                  className={`list-row game-row ${checked ? "selected" : ""}`}
-                  style={{ cursor: "pointer" }}
-                  onClick={() => toggleId(g.id)}
-                >
-                  <div className="row" style={{ flexWrap: "nowrap", minWidth: 0, flex: 1, gap: 12 }}>
-                    <input
-                      type="checkbox"
-                      aria-label={`Select game vs ${g.opponentName}`}
-                      checked={checked}
-                      onChange={() => toggleId(g.id)}
-                      onClick={(e) => e.stopPropagation()}
-                    />
-                    <span className={`result-dot ${g.result}`}>
-                      {g.result === "win" ? "W" : g.result === "loss" ? "L" : "½"}
-                    </span>
-                    <div style={{ minWidth: 0, flex: 1 }}>
-                      <div style={{ fontWeight: 600, fontSize: "0.92rem", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                        {g.openingName ?? `${g.speed} game`}
-                      </div>
-                      <div className="muted" style={{ fontSize: "0.8rem" }}>
-                        {g.playerColor === "white" ? "White" : "Black"} vs {g.opponentName}
-                        {g.opponentRating !== null ? ` (${g.opponentRating})` : ""}
-                        {" · "}
-                        {g.speed}
-                        {" · "}
-                        {formatShortDate(g.createdAt)}
+              )}
+              {remoteGames.map((g) => {
+                const checked = selectedIds.includes(g.id);
+                return (
+                  <div
+                    key={g.id}
+                    className={`ledger-row game-row ${checked ? "selected" : ""}`}
+                    style={{ cursor: "pointer" }}
+                    onClick={() => toggleId(g.id)}
+                  >
+                    <div className="row" style={{ flexWrap: "nowrap", minWidth: 0, flex: 1, gap: 12 }}>
+                      <input
+                        type="checkbox"
+                        aria-label={`Select game vs ${g.opponentName}`}
+                        checked={checked}
+                        onChange={() => toggleId(g.id)}
+                        onClick={(e) => e.stopPropagation()}
+                      />
+                      <span className={`result-box ${g.result}`}>
+                        {g.result === "win" ? "W" : g.result === "loss" ? "L" : "½"}
+                      </span>
+                      <div style={{ minWidth: 0, flex: 1 }}>
+                        <div style={{ fontWeight: 600, fontSize: "0.95rem", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                          {g.openingName ?? `${formatPerfName(g.speed)} game`}
+                        </div>
+                        <div className="meta-line">
+                          <span>
+                            {g.playerColor === "white" ? "White" : "Black"} vs {g.opponentName}
+                            {g.opponentRating !== null ? ` (${g.opponentRating})` : ""}
+                          </span>
+                          <span>{formatPerfName(g.speed)}</span>
+                          <span>{formatShortDate(g.createdAt)}</span>
+                        </div>
                       </div>
                     </div>
+                    <div className="game-row-meta">
+                      {g.accuracy !== null && <span className="tag tabular">{g.accuracy}% accuracy</span>}
+                      {g.synced ? (
+                        <Link
+                          to="/games/$gameId"
+                          params={{ gameId: g.id }}
+                          className="btn-link secondary sm"
+                          onClick={(e) => e.stopPropagation()}
+                        >
+                          Review
+                        </Link>
+                      ) : g.hasAnalysis ? (
+                        <span className="tag cobalt">Analyzed</span>
+                      ) : null}
+                    </div>
                   </div>
-                  <div className="game-row-meta">
-                    {g.accuracy !== null && <span className="badge mono">{g.accuracy}%</span>}
-                    {g.synced ? (
-                      <Link
-                        to="/games/$gameId"
-                        params={{ gameId: g.id }}
-                        className="badge good"
-                        style={{ textDecoration: "none" }}
-                        onClick={(e) => e.stopPropagation()}
-                      >
-                        Review →
-                      </Link>
-                    ) : g.hasAnalysis ? (
-                      <span className="badge">Eval</span>
-                    ) : null}
-                  </div>
-                </div>
-              );
-            })}
+                );
+              })}
+            </div>
           </section>
 
           {selectedIds.length > 0 && (
             <div className="selection-bar">
-              <span style={{ fontWeight: 600, fontSize: "0.9rem" }}>
+              <span style={{ fontWeight: 500 }}>
                 {selectedIds.length} game{selectedIds.length === 1 ? "" : "s"} selected
               </span>
               <div className="row">
                 <button className="ghost sm" onClick={() => setSelectedIds([])}>Cancel</button>
                 <button
-                  onClick={() => syncSelected.mutate(selectedIds)}
-                  disabled={syncSelected.isPending}
+                  onClick={() => importSelected.mutate(selectedIds)}
+                  disabled={importSelected.isPending}
                 >
-                  {syncSelected.isPending ? "Syncing…" : `Sync ${selectedIds.length} to Coach`}
+                  {importSelected.isPending
+                    ? "Importing…"
+                    : `Import ${selectedIds.length} game${selectedIds.length === 1 ? "" : "s"}`}
                 </button>
               </div>
             </div>
           )}
-          {syncSelected.error && <p className="badge bad" style={{ marginTop: 8 }}>{syncSelected.error.message}</p>}
+          {importSelected.error && <p className="tag bad wrap-tag" style={{ marginTop: 10 }}>{importSelected.error.message}</p>}
         </>
       )}
 
       {view === "synced" && (
-        <section className="surface-tight">
-          {syncedQ.data?.games.length === 0 && (
-            <div style={{ padding: 18 }}>
-              <p className="muted" style={{ margin: 0 }}>
-                No synced games yet. Switch to <strong>Browse Lichess</strong> to pick games you played.
+        <section className="ledger-section">
+          <div className="ledger-list">
+            {syncedQ.data?.games.length === 0 && (
+              <p className="muted">
+                No games imported yet. Switch to From Lichess to pick games you played.
               </p>
-            </div>
-          )}
-          {syncedQ.data?.games.map((g) => (
-            <Link key={g.id} to="/games/$gameId" params={{ gameId: g.id }} className="list-row">
-              <div style={{ minWidth: 0, flex: 1 }}>
-                <div style={{ fontWeight: 600, fontSize: "0.94rem" }}>{g.openingName ?? g.id}</div>
-                <div className="muted" style={{ fontSize: "0.8rem" }}>
-                  {g.playerColor} · {g.speed}
-                  {g.playerRating !== null ? ` · ${g.playerRating}` : ""}
-                  {g.accuracy !== null ? ` · ${g.accuracy}% acc` : ""}
+            )}
+            {syncedQ.data?.games.map((g) => (
+              <Link key={g.id} to="/games/$gameId" params={{ gameId: g.id }} className="ledger-row">
+                <div style={{ minWidth: 0, flex: 1 }}>
+                  <div style={{ fontWeight: 600, fontSize: "0.95rem" }}>{g.openingName ?? g.id}</div>
+                  <div className="meta-line">
+                    <span>Playing {g.playerColor}</span>
+                    <span>{formatPerfName(g.speed)}</span>
+                    {g.playerRating !== null && <span className="tabular">Rated {g.playerRating}</span>}
+                    {g.accuracy !== null && <span className="tabular">{g.accuracy}% accuracy</span>}
+                  </div>
                 </div>
-              </div>
-              <span
-                className={`badge ${
-                  g.deviation.kind === "player"
-                    ? "bad"
+                <span
+                  className={`tag ${
+                    g.deviation.kind === "player"
+                      ? "bad"
+                      : g.deviation.kind === "opponent"
+                        ? "warn"
+                        : "good"
+                  }`}
+                >
+                  {g.deviation.kind === "player"
+                    ? `Left book on move ${Math.ceil(g.deviation.ply / 2)}`
                     : g.deviation.kind === "opponent"
-                      ? "warn"
-                      : "good"
-                }`}
-              >
-                {g.deviation.kind === "player"
-                  ? `Deviation · ply ${g.deviation.ply}`
-                  : g.deviation.kind === "opponent"
-                    ? `Opp dev · ply ${g.deviation.ply}`
-                    : "In book"}
-              </span>
-            </Link>
-          ))}
+                      ? `Opponent left book on move ${Math.ceil(g.deviation.ply / 2)}`
+                      : "Matched study"}
+                </span>
+              </Link>
+            ))}
+          </div>
         </section>
       )}
 
       <details className="disclosure">
         <summary>
-          <span>Offline / Demo: Load sample Rapid games</span>
+          <span>Try with sample games</span>
           <span className="muted">+</span>
         </summary>
         <div className="disclosure-body between" style={{ flexWrap: "wrap", gap: 10 }}>
-          <span className="muted">Try the Polish &amp; QGD transposition demo without fetching Lichess.</span>
-          <button className="secondary sm" onClick={() => syncSample.mutate()} disabled={syncSample.isPending}>
-            {syncSample.isPending ? "Loading…" : "Load Sample Games"}
+          <span className="muted">Load two demo Rapid games (Polish Opening and QGD transposition).</span>
+          <button className="secondary sm" onClick={() => loadSample.mutate()} disabled={loadSample.isPending}>
+            {loadSample.isPending ? "Loading…" : "Load sample games"}
           </button>
         </div>
       </details>
     </div>
   );
-}
-
-const PERF_LABELS: Record<string, string> = {
-  rapid: "Rapid",
-  blitz: "Blitz",
-  bullet: "Bullet",
-  ultraBullet: "UltraBullet",
-  classical: "Classical",
-  correspondence: "Correspondence",
-  puzzle: "Puzzles",
-};
-
-function formatPerfName(perf: string): string {
-  return PERF_LABELS[perf] ?? (perf ? perf[0]!.toUpperCase() + perf.slice(1) : perf);
 }
 
 function ActivityPage() {
@@ -666,48 +691,46 @@ function ActivityPage() {
   const lPct = totalGames ? ((prof?.counts.loss ?? 0) / totalGames) * 100 : 0;
 
   return (
-    <div className="reveal">
+    <div>
       <div className="page-head">
         <div>
-          <h1 className="page-title">Lichess Activity</h1>
+          <h1 className="page-title">Activity</h1>
           <p className="page-sub">
-            Live snapshot for <strong>{session.data.player?.lichessUsername}</strong>
-            {prof?.zenMode ? " · Zen Mode hiding ratings" : ""}.
+            Recent Lichess results for <strong>{session.data.player?.lichessUsername}</strong>
+            {prof?.zenMode ? " (ratings hidden in Zen mode)" : ""}.
           </p>
         </div>
         <div className="row">
-          <Link to="/" className="btn-link secondary">Pick games →</Link>
-          <Link to="/repertoire" className="btn-link secondary">Browse Studies</Link>
+          <Link to="/" className="btn-link secondary sm">Browse games</Link>
+          <Link to="/repertoire" className="btn-link secondary sm">Browse studies</Link>
         </div>
       </div>
 
       {profileQ.error && (
-        <section className="surface">
-          <p className="badge bad wrap-chip">{profileQ.error.message}</p>
-        </section>
+        <p className="tag bad wrap-tag" style={{ marginBottom: 18 }}>{profileQ.error.message}</p>
       )}
 
-      <div className="ratings-grid">
+      <div className="ratings-row">
         {(["rapid", "blitz", "bullet", "puzzle"] as const).map((k) => {
           const stat = prof?.perfs[k];
           return (
-            <div key={k} className="rating-tile">
-              <div className="rating-label">{k}</div>
+            <div key={k} className="rating-item">
+              <div className="rating-label">{formatPerfName(k)}</div>
               <div className="rating-value">
                 {prof?.zenMode ? "•••" : profileQ.isLoading ? "…" : stat?.rating ?? "—"}
               </div>
-              <div className="muted" style={{ fontSize: "0.78rem" }}>
+              <div className="muted tabular" style={{ fontSize: "0.82rem" }}>
                 {profileQ.isLoading ? (
                   "Loading…"
                 ) : stat ? (
                   <>
-                    <span className="tabular">{stat.games.toLocaleString()}</span> played
+                    {stat.games.toLocaleString()} played
                     {!prof?.zenMode && stat.prog !== null && stat.prog !== 0 && (
                       <span
                         style={{
                           marginLeft: 6,
-                          color: stat.prog > 0 ? "var(--accent)" : "var(--bad)",
-                          fontFamily: "var(--font-mono)",
+                          fontWeight: 600,
+                          color: stat.prog > 0 ? "var(--pine)" : "var(--crimson)",
                         }}
                       >
                         {stat.prog > 0 ? `+${stat.prog}` : stat.prog}
@@ -726,11 +749,11 @@ function ActivityPage() {
       </div>
 
       {prof && totalGames > 0 && (
-        <section className="surface">
-          <div className="between" style={{ marginBottom: 8 }}>
-            <h3>Career Record</h3>
-            <span className="muted mono">
-              {prof.counts.win.toLocaleString()}W · {prof.counts.draw.toLocaleString()}D · {prof.counts.loss.toLocaleString()}L
+        <section className="ledger-section">
+          <div className="between" style={{ marginBottom: 10, flexWrap: "wrap" }}>
+            <h3>Career record</h3>
+            <span className="muted tabular" style={{ fontSize: "0.88rem" }}>
+              {prof.counts.win.toLocaleString()} wins, {prof.counts.draw.toLocaleString()} draws, {prof.counts.loss.toLocaleString()} losses
             </span>
           </div>
           <div className="wdl-bar">
@@ -741,75 +764,82 @@ function ActivityPage() {
         </section>
       )}
 
-      <section className="surface-tight">
-        <div style={{ padding: "14px 16px", borderBottom: "1px solid var(--line)" }}>
-          <h3>Recent Days</h3>
+      <section className="ledger-section">
+        <div className="ledger-head">
+          <h3>Recent days</h3>
         </div>
-        {activityQ.isLoading && (
-          <>
-            <div className="skeleton" />
-            <div className="skeleton" />
-            <div className="skeleton" />
-          </>
-        )}
-        {activityQ.error && (
-          <div style={{ padding: 16 }}>
-            <p className="badge bad wrap-chip">{activityQ.error.message}</p>
-          </div>
-        )}
-        {activityQ.data?.days
-          .filter((d) => d.games.length > 0 || d.puzzles || d.studiesCount > 0)
-          .slice(0, 14)
-          .map((d) => {
-            const w = d.games.reduce((s, g) => s + g.win, 0);
-            const dr = d.games.reduce((s, g) => s + g.draw, 0);
-            const l = d.games.reduce((s, g) => s + g.loss, 0);
-            const tot = w + dr + l;
-            return (
-              <div key={d.start} className="list-row" style={{ flexWrap: "wrap", alignItems: "flex-start" }}>
-                <div style={{ minWidth: 92 }}>
-                  <div style={{ fontWeight: 600, fontSize: "0.88rem" }}>{formatShortDate(d.start)}</div>
-                  <div className="muted" style={{ fontSize: "0.76rem" }}>
-                    {tot > 0 ? `${tot} game${tot === 1 ? "" : "s"}` : "Study / puzzles"}
-                  </div>
-                </div>
-                <div style={{ flex: 1, minWidth: 160 }}>
-                  {tot > 0 && (
-                    <div className="wdl-bar" style={{ marginBottom: 6 }}>
-                      <div className="wdl-w" style={{ width: `${(w / tot) * 100}%` }} />
-                      <div className="wdl-d" style={{ width: `${(dr / tot) * 100}%` }} />
-                      <div className="wdl-l" style={{ width: `${(l / tot) * 100}%` }} />
+        <div className="ledger-list">
+          {activityQ.isLoading && (
+            <>
+              <div className="skeleton" />
+              <div className="skeleton" />
+              <div className="skeleton" />
+            </>
+          )}
+          {activityQ.error && (
+            <div style={{ padding: "14px 0" }}>
+              <p className="tag bad wrap-tag">{activityQ.error.message}</p>
+            </div>
+          )}
+          {activityQ.data?.days
+            .filter((d) => d.games.length > 0 || d.puzzles || d.studiesCount > 0)
+            .slice(0, 14)
+            .map((d) => {
+              const w = d.games.reduce((s, g) => s + g.win, 0);
+              const dr = d.games.reduce((s, g) => s + g.draw, 0);
+              const l = d.games.reduce((s, g) => s + g.loss, 0);
+              const tot = w + dr + l;
+              return (
+                <div key={d.start} className="ledger-row" style={{ flexWrap: "wrap", alignItems: "flex-start" }}>
+                  <div style={{ minWidth: 96 }}>
+                    <div style={{ fontWeight: 600, fontSize: "0.92rem" }}>{formatShortDate(d.start)}</div>
+                    <div className="muted" style={{ fontSize: "0.8rem" }}>
+                      {tot > 0 ? `${tot} game${tot === 1 ? "" : "s"}` : "Study session"}
                     </div>
-                  )}
-                  <div className="chips">
-                    {d.games.map((g) => {
-                      const delta = g.rpAfter !== null && g.rpBefore !== null ? g.rpAfter - g.rpBefore : null;
-                      return (
-                        <span key={g.perf} className="badge mono wrap-chip">
-                          {formatPerfName(g.perf)}: {g.win}W-{g.loss}L{g.draw ? `-${g.draw}D` : ""}
-                          {delta !== null && delta !== 0 ? (
-                            <span style={{ color: delta > 0 ? "var(--accent)" : "var(--bad)" }}>
-                              {delta > 0 ? `+${delta}` : delta}
-                            </span>
-                          ) : null}
+                  </div>
+                  <div style={{ flex: 1, minWidth: 160 }}>
+                    {tot > 0 && (
+                      <div className="wdl-bar" style={{ marginBottom: 8 }}>
+                        <div className="wdl-w" style={{ width: `${(w / tot) * 100}%` }} />
+                        <div className="wdl-d" style={{ width: `${(dr / tot) * 100}%` }} />
+                        <div className="wdl-l" style={{ width: `${(l / tot) * 100}%` }} />
+                      </div>
+                    )}
+                    <div className="chips">
+                      {d.games.map((g) => {
+                        const delta = g.rpAfter !== null && g.rpBefore !== null ? g.rpAfter - g.rpBefore : null;
+                        return (
+                          <span key={g.perf} className="tag tabular wrap-tag">
+                            {formatPerfName(g.perf)}: {g.win}W {g.loss}L{g.draw ? ` ${g.draw}D` : ""}
+                            {delta !== null && delta !== 0 ? (
+                              <span
+                                style={{
+                                  fontWeight: 600,
+                                  color: delta > 0 ? "var(--pine)" : "var(--crimson)",
+                                }}
+                              >
+                                {delta > 0 ? `+${delta}` : delta}
+                              </span>
+                            ) : null}
+                          </span>
+                        );
+                      })}
+                      {d.puzzles && (
+                        <span className="tag tabular wrap-tag">
+                          Puzzles: {d.puzzles.win}/{d.puzzles.win + d.puzzles.loss}
                         </span>
-                      );
-                    })}
-                    {d.puzzles && (
-                      <span className="badge mono wrap-chip">
-                        Puzzles: {d.puzzles.win}/{d.puzzles.win + d.puzzles.loss}
-                      </span>
-                    )}
-                    {d.studiesCount > 0 && (
-                      <span className="badge good wrap-chip">
-                        {d.studiesCount} study edit{d.studiesCount === 1 ? "" : "s"}
-                      </span>
-                    )}
+                      )}
+                      {d.studiesCount > 0 && (
+                        <span className="tag good wrap-tag">
+                          {d.studiesCount} study edit{d.studiesCount === 1 ? "" : "s"}
+                        </span>
+                      )}
+                    </div>
                   </div>
                 </div>
-              </div>
-            );
-          })}
+              );
+            })}
+        </div>
       </section>
     </div>
   );
@@ -877,137 +907,145 @@ function RepertoirePage() {
   );
 
   return (
-    <div className="reveal">
+    <div>
       <div className="page-head">
         <div>
           <h1 className="page-title">Studies</h1>
           <p className="page-sub">
-            Select any Lichess Study to import its variations, arrows, ideas, tricks, and traps verbatim.
+            Import Lichess Studies with all variations, arrows, and commentary kept intact.
           </p>
         </div>
       </div>
 
-      <section className="surface" style={{ padding: 14 }}>
-        <div className="study-toolbar">
-          <input
-            className="filter-input"
-            aria-label="Filter studies by name"
-            placeholder="Filter studies…"
-            value={filterText}
-            onChange={(e) => setFilterText(e.target.value)}
-          />
-          <input
-            aria-label="Browse another Lichess author"
-            placeholder={`Author (${browseAuthor})`}
-            value={authorQuery}
-            onChange={(e) => setAuthorQuery(e.target.value)}
-          />
-          <button
-            className="secondary"
-            onClick={() => setActiveAuthor(authorQuery.trim() || null)}
-          >
-            Load
-          </button>
-        </div>
-      </section>
+      <div className="study-toolbar">
+        <input
+          className="filter-input"
+          aria-label="Filter studies by name"
+          placeholder="Filter studies by title"
+          value={filterText}
+          onChange={(e) => setFilterText(e.target.value)}
+        />
+        <input
+          aria-label="Browse another Lichess author"
+          placeholder={`Author (${browseAuthor})`}
+          value={authorQuery}
+          onChange={(e) => setAuthorQuery(e.target.value)}
+        />
+        <button
+          className="secondary"
+          onClick={() => setActiveAuthor(authorQuery.trim() || null)}
+        >
+          Load
+        </button>
+      </div>
 
       {importStudy.data && (
-        <p className="badge good" style={{ marginBottom: 12 }}>
-          Imported {importStudy.data.chapterCount} ch · {importStudy.data.nodeCount} Position Keys
-          {importStudy.data.skippedInvalid > 0 ? ` (${importStudy.data.skippedInvalid} skipped)` : ""}
+        <p className="tag good wrap-tag" style={{ marginBottom: 14 }}>
+          Imported {importStudy.data.chapterCount} chapter{importStudy.data.chapterCount === 1 ? "" : "s"} ({importStudy.data.nodeCount} positions saved{importStudy.data.skippedInvalid > 0 ? `, ${importStudy.data.skippedInvalid} skipped` : ""}).
         </p>
       )}
       {importStudy.error && (
-        <p className="badge bad" style={{ marginBottom: 12 }}>{importStudy.error.message}</p>
+        <p className="tag bad wrap-tag" style={{ marginBottom: 14 }}>{importStudy.error.message}</p>
       )}
 
-      <section className="surface-tight">
-        <div className="between" style={{ padding: "12px 16px", borderBottom: "1px solid var(--line)" }}>
-          <h3>Lichess Studies · {browseAuthor}</h3>
+      <section className="ledger-section">
+        <div className="ledger-head">
+          <h3>Studies by {browseAuthor}</h3>
           {activeAuthor && (
             <button className="ghost sm" onClick={() => { setActiveAuthor(null); setAuthorQuery(""); }}>
-              Back to mine
+              Back to my Studies
             </button>
           )}
         </div>
-        {studiesListQ.isLoading && (
-          <>
-            <div className="skeleton" />
-            <div className="skeleton" />
-          </>
-        )}
-        {studiesListQ.error && (
-          <div style={{ padding: 16 }}>
-            <p className="badge bad">{studiesListQ.error.message}</p>
-          </div>
-        )}
-        {!studiesListQ.isLoading && !studiesListQ.error && filtered.length === 0 && (
-          <div style={{ padding: 16 }}>
-            <p className="muted" style={{ margin: 0 }}>No Studies found for {browseAuthor}.</p>
-          </div>
-        )}
-        {filtered.map((s) => (
-          <div key={s.id} className="list-row">
-            <div style={{ minWidth: 0, flex: 1 }}>
-              <div style={{ fontWeight: 600, fontSize: "0.94rem" }}>{s.name}</div>
-              <div className="muted" style={{ fontSize: "0.78rem" }}>
-                Updated {formatShortDate(s.updatedAt)} · <span className="mono">{s.id}</span>
-                {s.imported && s.chapterCount !== null ? ` · ${s.chapterCount} ch synced` : ""}
-              </div>
+        <div className="ledger-list">
+          {studiesListQ.isLoading && (
+            <>
+              <div className="skeleton" />
+              <div className="skeleton" />
+            </>
+          )}
+          {studiesListQ.error && (
+            <div style={{ padding: "14px 0" }}>
+              <p className="tag bad wrap-tag">{studiesListQ.error.message}</p>
             </div>
-            <button
-              className={s.imported ? "secondary sm" : "sm"}
-              disabled={importStudy.isPending}
-              onClick={() => importStudy.mutate({ studyId: s.id, title: s.name })}
-            >
-              {importingId === s.id ? "Importing…" : s.imported ? "Re-sync" : "Import"}
-            </button>
-          </div>
-        ))}
+          )}
+          {!studiesListQ.isLoading && !studiesListQ.error && filtered.length === 0 && (
+            <p className="muted">No Studies matched for {browseAuthor}. Clear the filter or enter another username.</p>
+          )}
+          {filtered.map((s) => (
+            <div key={s.id} className="ledger-row">
+              <div style={{ minWidth: 0, flex: 1 }}>
+                <div style={{ fontWeight: 600, fontSize: "0.96rem" }}>{s.name}</div>
+                <div className="meta-line">
+                  <span>Updated {formatShortDate(s.updatedAt)}</span>
+                  <span className="code-text">{s.id}</span>
+                  {s.imported && s.chapterCount !== null && (
+                    <span style={{ color: "var(--pine)", fontWeight: 500 }}>
+                      {s.chapterCount} chapter{s.chapterCount === 1 ? "" : "s"} imported
+                    </span>
+                  )}
+                </div>
+              </div>
+              <button
+                className={s.imported ? "secondary sm" : "sm"}
+                disabled={importStudy.isPending}
+                onClick={() => importStudy.mutate({ studyId: s.id, title: s.name })}
+              >
+                {importingId === s.id ? "Importing…" : s.imported ? "Re-import" : "Import"}
+              </button>
+            </div>
+          ))}
+        </div>
       </section>
 
       {(syncedQ.data?.studies.length ?? 0) > 0 && (
-        <section className="surface-tight">
-          <div style={{ padding: "12px 16px", borderBottom: "1px solid var(--line)" }}>
-            <h3>Synced in Coach</h3>
+        <section className="ledger-section">
+          <div className="ledger-head">
+            <h3>Imported in Chess Coach</h3>
           </div>
-          {syncedQ.data?.studies.map((s) => (
-            <div key={s.study_id} className="list-row">
-              <div>
-                <strong>{s.title}</strong>{" "}
-                <span className="muted mono">({s.study_id})</span>
+          <div className="ledger-list">
+            {syncedQ.data?.studies.map((s) => (
+              <div key={s.study_id} className="ledger-row">
+                <div>
+                  <strong>{s.title}</strong>{" "}
+                  <span className="muted code-text">{s.study_id}</span>
+                </div>
+                <span className="tag good tabular">
+                  {s.chapter_count} chapter{s.chapter_count === 1 ? "" : "s"}
+                </span>
               </div>
-              <span className="badge good">{s.chapter_count} ch</span>
-            </div>
-          ))}
+            ))}
+          </div>
         </section>
       )}
 
       <details className="disclosure">
         <summary>
-          <span>Advanced: Import by Study ID or paste PGN</span>
+          <span>Import by Study ID or PGN</span>
           <span className="muted">+</span>
         </summary>
-        <div className="disclosure-body" style={{ display: "grid", gap: 10 }}>
+        <div className="disclosure-body" style={{ display: "grid", gap: 12, maxWidth: 560 }}>
           <label>
             <span className="muted">Study ID</span>
             <input aria-label="Study ID" value={studyId} onChange={(e) => setStudyId(e.target.value)} />
           </label>
           <label>
-            <span className="muted">Label</span>
+            <span className="muted">Title</span>
             <input aria-label="Study label" value={title} onChange={(e) => setTitle(e.target.value)} />
           </label>
           <label>
-            <span className="muted">PGN (leave blank to fetch from Lichess)</span>
+            <span className="muted">PGN (leave blank to fetch directly from Lichess)</span>
             <textarea aria-label="Study PGN" value={pgn} onChange={(e) => setPgn(e.target.value)} />
           </label>
-          <button
-            className="secondary"
-            onClick={() => importStudy.mutate({ studyId, title, pgn: pgn.trim() || undefined })}
-            disabled={importStudy.isPending}
-          >
-            {importStudy.isPending ? "Importing…" : "Import Repertoire"}
-          </button>
+          <div>
+            <button
+              className="secondary"
+              onClick={() => importStudy.mutate({ studyId, title, pgn: pgn.trim() || undefined })}
+              disabled={importStudy.isPending}
+            >
+              {importStudy.isPending ? "Importing…" : "Import study"}
+            </button>
+          </div>
         </div>
       </details>
     </div>
@@ -1108,7 +1146,7 @@ function GameReviewPage() {
   const runBrowserEngine = async () => {
     if (!activePly) return;
     setEngineError(null);
-    setEngineProgress("Starting Stockfish 19 Lite…");
+    setEngineProgress("Starting engine analysis…");
     try {
       const analysis = await runStockfishInBrowser({
         fen: activePly.fenBefore,
@@ -1119,7 +1157,7 @@ function GameReviewPage() {
         method: "POST",
         body: JSON.stringify({ ...analysis, fen: activePly.fenBefore }),
       });
-      setEngineProgress(`Done (depth ${analysis.depth})`);
+      setEngineProgress(`Analysis complete (depth ${analysis.depth})`);
       qc.invalidateQueries({ queryKey: ["game", gameId] });
     } catch (err) {
       setEngineError(err instanceof Error ? err.message : "Engine error");
@@ -1128,140 +1166,136 @@ function GameReviewPage() {
   };
 
   if (!session.data?.signedIn) return <SignInCard />;
-  if (gameQ.isLoading || !gameQ.data) return <section className="surface">Loading game…</section>;
+  if (gameQ.isLoading || !gameQ.data) return <p className="muted">Loading game…</p>;
 
   const { game, deterministicNote, coachingNotes } = gameQ.data;
   const deviationPly = game.deviation.kind !== "none" ? game.deviation.ply : null;
   const shapes = game.deviation.kind !== "none" ? game.deviation.expected.shapes : [];
 
   return (
-    <div className="reveal">
+    <div>
       <div className="page-head">
         <div>
-          <h1 className="page-title" style={{ fontSize: "clamp(1.35rem, 2.8vw, 1.8rem)" }}>
+          <h1 className="page-title" style={{ fontSize: "clamp(1.45rem, 3vw, 1.95rem)" }}>
             {game.openingName ?? game.id}
           </h1>
           <p className="page-sub">
-            Playing {game.playerColor} · {game.plies.length} plies
+            Playing {game.playerColor}, {game.plies.length} half-moves recorded
           </p>
         </div>
-        <Link to="/" className="btn-link secondary">← Games</Link>
+        <Link to="/" className="btn-link secondary sm">Back to games</Link>
       </div>
 
       <div className="review-grid">
-        <div className="board-col surface">
-          {activePly && (
-            <BoardView fen={activePly.fenBefore} orientation={game.playerColor} shapes={shapes} />
-          )}
-          <div className="row" style={{ justifyContent: "center" }}>
-            <button className="secondary sm" onClick={() => setPlyIdx((p) => Math.max(0, (p ?? 0) - 1))}>
-              Prev
-            </button>
-            <span className="badge mono">
-              {activePly?.ply ?? 0} / {game.plies.length}
-              {activePly && activePly.winPctLoss >= 5 ? ` · -${activePly.winPctLoss.toFixed(0)}%` : ""}
-            </span>
-            <button
-              className="secondary sm"
-              onClick={() => setPlyIdx((p) => Math.min(game.plies.length - 1, (p ?? 0) + 1))}
-            >
-              Next
-            </button>
-            {deviationPly !== null && (
-              <button
-                className="ghost sm"
-                onClick={() => setPlyIdx(Math.max(0, deviationPly - 1))}
-              >
-                Deviation
-              </button>
+        <div className="board-col">
+          <div className="board-pedestal">
+            {activePly && (
+              <BoardView fen={activePly.fenBefore} orientation={game.playerColor} shapes={shapes} />
             )}
+            <div className="row" style={{ justifyContent: "center", marginTop: 12 }}>
+              <button className="secondary sm" onClick={() => setPlyIdx((p) => Math.max(0, (p ?? 0) - 1))}>
+                Previous
+              </button>
+              <span className="tag tabular">
+                Move {Math.ceil((activePly?.ply ?? 1) / 2)} ({activePly?.ply ?? 0}/{game.plies.length})
+                {activePly && activePly.winPctLoss >= 5 ? `, -${activePly.winPctLoss.toFixed(0)}%` : ""}
+              </span>
+              <button
+                className="secondary sm"
+                onClick={() => setPlyIdx((p) => Math.min(game.plies.length - 1, (p ?? 0) + 1))}
+              >
+                Next
+              </button>
+              {deviationPly !== null && (
+                <button
+                  className="ghost sm"
+                  onClick={() => setPlyIdx(Math.max(0, deviationPly - 1))}
+                >
+                  Jump to deviation
+                </button>
+              )}
+            </div>
+            <div style={{ marginTop: 10 }}>
+              <button style={{ width: "100%" }} onClick={runBrowserEngine}>
+                Analyze position
+              </button>
+            </div>
+            {engineProgress && (
+              <p className="muted" style={{ textAlign: "center", fontSize: "0.84rem", margin: "8px 0 0" }}>
+                {engineProgress}
+              </p>
+            )}
+            {engineError && <p className="tag bad wrap-tag" style={{ marginTop: 8 }}>{engineError}</p>}
           </div>
-          <div style={{ marginTop: 10 }}>
-            <button style={{ width: "100%" }} onClick={runBrowserEngine}>
-              Analyze position (SF19 Lite)
-            </button>
-          </div>
-          {engineProgress && <p className="muted" style={{ textAlign: "center", marginBottom: 0 }}>{engineProgress}</p>}
-          {engineError && <p className="badge bad" style={{ marginTop: 8 }}>{engineError}</p>}
         </div>
 
         <div>
           {game.deviation.kind !== "none" && (
-            <section className="surface">
+            <section className="sheet-note">
               <div className="between" style={{ marginBottom: 8 }}>
-                <h3>{game.deviation.kind === "player" ? "Player Deviation" : "Opponent Deviation"}</h3>
-                <span className={`badge ${game.deviation.kind === "player" ? "bad" : "warn"} mono`}>
-                  ply {game.deviation.ply}
+                <h3>{game.deviation.kind === "player" ? "You left your Study" : "Opponent left your Study"}</h3>
+                <span className={`tag ${game.deviation.kind === "player" ? "bad" : "warn"} tabular`}>
+                  Move {Math.ceil(game.deviation.ply / 2)}
                 </span>
               </div>
               <p style={{ margin: "4px 0 6px" }}>
-                Played <strong className="mono">{game.deviation.playedSan}</strong> · Study recommends{" "}
-                <strong className="mono" style={{ color: "var(--accent)" }}>
+                Played <strong className="code-text">{game.deviation.playedSan}</strong>. Your Study recommends{" "}
+                <strong className="code-text" style={{ color: "var(--pine)" }}>
                   {game.deviation.expected.expectedSan}
                 </strong>{" "}
-                <span className="muted">({game.deviation.expected.chapterName})</span>
+                <span className="muted">({game.deviation.expected.chapterName})</span>.
               </p>
               {game.deviation.expected.notesVerbatim.map((note, i) => (
-                <p
-                  key={i}
-                  style={{
-                    margin: "8px 0 0",
-                    paddingLeft: 12,
-                    borderLeft: "2px solid var(--accent)",
-                    color: "var(--text-soft)",
-                    fontStyle: "italic",
-                    fontSize: "0.9rem",
-                  }}
-                >
+                <blockquote key={i} className="study-quote">
                   &ldquo;{note}&rdquo;
-                </p>
+                </blockquote>
               ))}
             </section>
           )}
 
-          <section className="surface">
+          <section className="sheet-note">
             <div className="between" style={{ marginBottom: 8 }}>
-              <h3>Fact Note</h3>
-              <span className="badge">Deterministic</span>
+              <h3>Position summary</h3>
+              <span className="tag">Verified facts</span>
             </div>
-            <p style={{ margin: "0 0 12px", color: "var(--text-soft)" }}>
-              {deterministicNote ?? "No Deviation yet — run SF19 Lite on any critical position."}
+            <p style={{ margin: "0 0 14px", color: "var(--ink-soft)" }}>
+              {deterministicNote ?? "This opening matched your imported Studies. Run engine analysis on any move to check deeper tactics."}
             </p>
             <div className="row">
               <input
                 aria-label="Ask the grounded coach"
-                placeholder="Ask why your Study prefers that move…"
+                placeholder="Ask why your Study prefers this move"
                 value={question}
                 onChange={(e) => setQuestion(e.target.value)}
                 style={{ flex: 1, minWidth: 180 }}
               />
               <button onClick={() => askCoach.mutate()} disabled={askCoach.isPending}>
-                {askCoach.isPending ? "Checking…" : "Ask Coach"}
+                {askCoach.isPending ? "Checking…" : "Ask coach"}
               </button>
             </div>
-            {askCoach.error && <p className="badge bad" style={{ marginTop: 8 }}>{askCoach.error.message}</p>}
+            {askCoach.error && <p className="tag bad wrap-tag" style={{ marginTop: 8 }}>{askCoach.error.message}</p>}
           </section>
 
           {coachingNotes.map((n) => (
-            <section key={n.id} className="surface">
+            <section key={n.id} className="sheet-note">
               <div className="between" style={{ marginBottom: 6 }}>
-                <span className="muted">{n.question ?? "Post-game Coaching Note"}</span>
-                <span className={`badge ${n.result.kind === "verified" ? "good" : "warn"}`}>
-                  {n.result.kind === "verified" ? `Verified (${n.result.verdict.source})` : "Fallback"}
+                <span className="muted">{n.question ?? "Post-game review"}</span>
+                <span className={`tag ${n.result.kind === "verified" ? "good" : "warn"}`}>
+                  {n.result.kind === "verified" ? "Checked" : "Fallback note"}
                 </span>
               </div>
               <p style={{ margin: 0 }}>{n.result.text}</p>
               {n.result.verdict.reasons && n.result.verdict.reasons.length > 0 && (
-                <p className="muted" style={{ margin: "6px 0 0", fontSize: "0.78rem" }}>
+                <p className="muted" style={{ margin: "6px 0 0", fontSize: "0.82rem" }}>
                   {n.result.verdict.reasons[0]}
                 </p>
               )}
             </section>
           ))}
 
-          <section className="surface">
+          <section className="sheet-note">
             <div className="between" style={{ flexWrap: "wrap" }}>
-              <h3>Save to Lichess Study</h3>
+              <h3>Save back to Lichess Study</h3>
               <div className="row">
                 {(studiesQ.data?.studies.length ?? 0) > 1 && (
                   <select
@@ -1284,8 +1318,8 @@ function GameReviewPage() {
               <div style={{ marginTop: 10 }}>
                 <p className="muted" style={{ margin: "0 0 6px" }}>
                   {writebackPreview.readOnlyCopyOnly
-                    ? "Read-only session: copy this Lichess-safe PGN."
-                    : "Dry-run preview (fixed chapter slot, standard $1–$19 NAGs)."}
+                    ? "Read-only mode. Copy this PGN into Lichess manually."
+                    : "Dry-run preview before writing to your Study chapter."}
                 </p>
                 <pre className="pgn-box">{writebackPreview.pgn}</pre>
               </div>
@@ -1298,8 +1332,8 @@ function GameReviewPage() {
 }
 
 const LEAK_LABELS: Record<string, string> = {
-  playerDeviations: "Player deviations",
-  opponentGaps: "Opponent gaps",
+  playerDeviations: "Left Study early",
+  opponentGaps: "Unprepared replies",
   hangingMine: "Hanging pieces",
   isolatedPawns: "Isolated pawns",
   kingInCenter: "King in center",
@@ -1346,33 +1380,33 @@ function LeaksPage() {
   const maxVal = Math.max(1, ...entries.map(([, v]) => v));
 
   return (
-    <div className="reveal">
+    <div>
       <div className="page-head">
         <div>
-          <h1 className="page-title">Leaks &amp; Profile</h1>
+          <h1 className="page-title">Leaks &amp; settings</h1>
           <p className="page-sub">
             {leaksQ.data?.zenMode
-              ? "Zen Mode is ON — ratings are hidden everywhere while still calibrating quietly."
+              ? "Zen mode is on. Ratings stay hidden across the app while study difficulty adjusts quietly."
               : leaksQ.data?.inferredElo
-                ? `Inferred rating band: ~${leaksQ.data.inferredElo} · ${leaksQ.data.fsrsCardsTracked} FSRS-6 cards tracked`
-                : "Sync games to surface your top recurring leaks."}
+                ? `Estimated strength around ${leaksQ.data.inferredElo}, ${leaksQ.data.fsrsCardsTracked} positions scheduled for review.`
+                : "Import games to spot your recurring mistakes."}
           </p>
         </div>
         <button
-          className="secondary"
+          className="secondary sm"
           onClick={() => toggleZen.mutate(!leaksQ.data?.zenMode)}
         >
-          {leaksQ.data?.zenMode ? "Disable Zen Mode" : "Enable Zen Mode"}
+          {leaksQ.data?.zenMode ? "Turn off Zen mode" : "Turn on Zen mode"}
         </button>
       </div>
 
-      <section className="surface">
-        <div className="between" style={{ marginBottom: 10 }}>
-          <h3>Recurring Leak Breakdown</h3>
-          <span className="badge good mono">{leaksQ.data?.fsrsCardsTracked ?? 0} FSRS-6 cards</span>
+      <section className="ledger-section">
+        <div className="ledger-head">
+          <h3>Recurring mistakes</h3>
+          <span className="tag good tabular">{leaksQ.data?.fsrsCardsTracked ?? 0} scheduled</span>
         </div>
         {entries.length === 0 ? (
-          <p className="muted" style={{ margin: 0 }}>Sync games from the Games tab to populate leaks.</p>
+          <p className="muted" style={{ marginTop: 12 }}>Import games from the Games tab to measure recurring mistakes.</p>
         ) : (
           entries.map(([key, count]) => (
             <div key={key} className="leak-bar-row">
@@ -1380,39 +1414,43 @@ function LeaksPage() {
               <div className="leak-track">
                 <div className="leak-fill" style={{ width: `${(count / maxVal) * 100}%` }} />
               </div>
-              <span className="mono" style={{ textAlign: "right" }}>{count}</span>
+              <span className="tabular" style={{ textAlign: "right", fontWeight: 500 }}>{count}</span>
             </div>
           ))
         )}
       </section>
 
       {(leaksQ.data?.topGames.length ?? 0) > 0 && (
-        <section className="surface-tight">
-          <div style={{ padding: "12px 16px", borderBottom: "1px solid var(--line)" }}>
-            <h3>Priority Review Queue</h3>
+        <section className="ledger-section">
+          <div className="ledger-head">
+            <h3>Review queue</h3>
           </div>
-          {leaksQ.data?.topGames.slice(0, 5).map((g) => (
-            <Link key={g.gameId} to="/games/$gameId" params={{ gameId: g.gameId }} className="list-row">
-              <span style={{ fontWeight: 500, minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                {g.openingName ?? g.gameId}
-              </span>
-              <span className="badge warn mono">score {g.priorityScore.toFixed(2)} →</span>
-            </Link>
-          ))}
+          <div className="ledger-list">
+            {leaksQ.data?.topGames.slice(0, 5).map((g) => (
+              <Link key={g.gameId} to="/games/$gameId" params={{ gameId: g.gameId }} className="ledger-row">
+                <span style={{ fontWeight: 500, minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                  {g.openingName ?? g.gameId}
+                </span>
+                <span className="tag warn tabular">Priority {g.priorityScore.toFixed(2)}</span>
+              </Link>
+            ))}
+          </div>
         </section>
       )}
 
-      <section className="surface">
-        <h3 style={{ marginBottom: 6 }}>AI Provider (Privacy First)</h3>
-        <p className="muted" style={{ marginTop: 0 }}>
-          Default without a key is <strong>Cloudflare Workers AI</strong> (free Neurons) + deterministic
-          fallback. Optionally store your own Google AI Studio key in this browser session only.
+      <section className="ledger-section">
+        <div className="ledger-head" style={{ marginBottom: 12 }}>
+          <h3>Optional AI key</h3>
+        </div>
+        <p className="muted" style={{ marginTop: 0, maxWidth: "60ch" }}>
+          Chess Coach works without an API key using built-in free analysis. You can optionally save your own
+          Google AI Studio key for this browser tab only.
         </p>
-        <div className="row">
+        <div className="row" style={{ maxWidth: 540 }}>
           <input
             type="password"
             aria-label="Optional Google AI Studio key"
-            placeholder="Optional BYO Google AI Studio key (sessionStorage only)"
+            placeholder="Google AI Studio key (kept only in this tab)"
             value={byoKey}
             onChange={(e) => {
               setByoKey(e.target.value);
