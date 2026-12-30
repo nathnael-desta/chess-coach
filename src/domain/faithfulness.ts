@@ -157,6 +157,8 @@ export interface DraftDigestMoment {
   readonly ply: number;
   readonly headline: string;
   readonly why: string;
+  readonly whyNotPlayed?: string;
+  readonly betterPlan?: string;
   readonly plan: string;
   readonly fact_refs: readonly string[];
 }
@@ -193,7 +195,7 @@ const MOTIF_ALLOWLIST: readonly { readonly re: RegExp; readonly codes: readonly 
   { re: /\bpassed\s+pawns?\b/i, codes: ["PASSED_PAWN"], label: "passed pawn" },
   { re: /\bhanging\b|\bundefended\b/i, codes: ["HANGING_PIECE"], label: "hanging" },
   { re: /\boverloaded\b/i, codes: ["OVERLOADED_DEFENDER"], label: "overloaded" },
-  { re: /\btrapped\b/i, codes: ["MATERIAL_LOSS"], label: "trapped" },
+  { re: /\btrapped\b/i, codes: ["TRAPPED_PIECE", "MATERIAL_LOSS"], label: "trapped" },
   { re: /\bbishop\s+pair\b/i, codes: ["BISHOP_PAIR"], label: "bishop pair" },
   { re: /\bpawn\s+break\b/i, codes: ["PAWN_BREAK"], label: "pawn break" },
   { re: /\ben\s+passant\b/i, codes: [], label: "en passant" },
@@ -257,7 +259,7 @@ export function verifyDigestMoment(args: {
 }): MomentVerificationResult {
   const { draft, moment, explorerAvailable } = args;
   const reasons: string[] = [];
-  const prose = `${draft.headline} ${draft.why} ${draft.plan}`.trim();
+  const prose = `${draft.headline} ${draft.why} ${draft.whyNotPlayed ?? ""} ${draft.betterPlan ?? ""} ${draft.plan}`.trim();
 
   // Gate 1: Schema & citation binding
   if (!draft.headline.trim() || !draft.why.trim()) {

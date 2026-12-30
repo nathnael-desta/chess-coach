@@ -155,3 +155,147 @@ export function runStockfishInBrowser(args: {
     }
   });
 }
+
+export interface LocalPlyEval {
+  readonly ply: number;
+  readonly score: EngineScore;
+  readonly depth: number;
+  readonly bestUci: string | null;
+  readonly bestSan: SanMove | null;
+}
+
+/**
+ * Sequential single-worker two-pass Stockfish 19 Lite sweep for unanalyzed games.
+ * Skips early opening book hits & <=7-piece tablebase endgames, runs 60k nodes Pass 1
+ * (~209ms/ply measured) then 250k nodes Pass 2 on large swings, pauses when tab is hidden.
+ */
+export async function runFullGameAnalysisInBrowser(args: {
+  readonly plies: readonly { readonly ply: number; readonly fenBefore: string; readonly fenAfter: string; readonly positionKey: string }[];
+  readonly ecoBookKeys?: Readonly<Record<string, readonly [string, string]>>;
+  readonly signal?: AbortSignal;
+  readonly onPly?: (ev: LocalPlyEval, done: number, total: number, pass: 1 | 2) => void;
+}): Promise<LocalPlyEval[]> {
+  const toAnalyze = args.plies.filter((p) => {
+    const pieces = (p.fenAfter.split(" ")[0] ?? "").match(/[pnbrqkPNBRQK]/g)?.length ?? 32;
+    if (pieces <= 7) return false;
+    if (p.ply <= 8 && args.ecoBookKeys && args.ecoBookKeys[p.positionKey]) return false;
+    return true;
+  });
+  if (toAnalyze.length === 0) return [];
+
+  const worker = new Worker("/engine/stockfish-19-lite-single.js");
+  let waiter: ((line: string) => boolean) | null = null;
+  const collected: string[] = [];
+
+  const waitFor = (pred: (line: string) => boolean, timeoutMs: number) =>
+    new Promise<{ lines: string[]; timedOut: boolean }>((resolve) => {
+      collected.length = 0;
+      const timer = window.setTimeout(() => {
+        waiter = null;
+        try { worker.postMessage("stop"); } catch {}
+        resolve({ lines: [...collected], timedOut: true });
+      }, timeoutMs);
+      waiter = (line) => {
+        collected.push(line);
+        if (pred(line)) {
+          window.clearTimeout(timer);
+          waiter = null;
+          resolve({ lines: [...collected], timedOut: false });
+          return true;
+        }
+        return false;
+      };
+    });
+
+  worker.onmessage = (ev) => {
+    const line = String(ev.data ?? "").trim();
+    if (waiter) waiter(line);
+  };
+
+  const searchOne = async (fen: string, nodes: number, timeoutMs: number): Promise<{ score: EngineScore; depth: number; bestUci: string | null } | null> => {
+    const validated = validateFen(fen);
+    if (typeof validated !== "string") return null;
+    const turn = validated.split(" ")[1] === "b" ? "black" : "white";
+    worker.postMessage(`position fen ${validated}`);
+    worker.postMessage(`go nodes ${nodes}`);
+    const res = await waitFor((l) => l.startsWith("bestmove "), timeoutMs);
+    let best: RawUciLine | null = null;
+    let bestUci: string | null = null;
+    for (const l of res.lines) {
+      if (l.startsWith("info ")) {
+        const parsed = parseUciInfoLine(l, turn);
+        if (parsed && parsed.multipv === 1) best = parsed;
+      } else if (l.startsWith("bestmove ")) {
+        const tok = l.split(/\s+/)[1];
+        if (tok && tok !== "(none)") bestUci = tok;
+      }
+    }
+    if (!best) return null;
+    return { score: best.score, depth: best.depth, bestUci };
+  };
+
+  const waitWhileHidden = async () => {
+    while (typeof document !== "undefined" && document.hidden && !args.signal?.aborted) {
+      await new Promise((r) => window.setTimeout(r, 400));
+    }
+  };
+
+  try {
+    worker.postMessage("uci");
+    await waitFor((l) => l === "uciok", 5_000);
+    worker.postMessage("setoption name Hash value 16");
+    worker.postMessage("setoption name UCI_ShowWDL value true");
+    worker.postMessage("isready");
+    await waitFor((l) => l === "readyok", 5_000);
+
+    const out = new Map<number, LocalPlyEval>();
+    let prevCp = 15;
+    const swingCandidates: { ply: number; fenBefore: string; fenAfter: string }[] = [];
+
+    for (let i = 0; i < toAnalyze.length; i++) {
+      if (args.signal?.aborted) break;
+      await waitWhileHidden();
+      const item = toAnalyze[i]!;
+      const r = await searchOne(item.fenAfter, 60_000, 3_500);
+      if (!r) continue;
+      const evalObj: LocalPlyEval = {
+        ply: item.ply,
+        score: r.score,
+        depth: r.depth,
+        bestUci: r.bestUci,
+        bestSan: uciToSan(item.fenBefore, r.bestUci),
+      };
+      out.set(item.ply, evalObj);
+      args.onPly?.(evalObj, i + 1, toAnalyze.length, 1);
+
+      const cp = r.score.kind === "mate" ? r.score.whiteSign * 1000 : r.score.whiteCp;
+      if (Math.abs(cp - prevCp) >= 120) swingCandidates.push(item);
+      prevCp = cp;
+    }
+
+    // Pass 2: refine up to 6 largest swings at 250k nodes
+    const refined = swingCandidates.slice(0, 6);
+    for (let i = 0; i < refined.length; i++) {
+      if (args.signal?.aborted) break;
+      await waitWhileHidden();
+      const item = refined[i]!;
+      const rBefore = await searchOne(item.fenBefore, 250_000, 6_000);
+      const rAfter = await searchOne(item.fenAfter, 250_000, 6_000);
+      if (!rAfter) continue;
+      const evalObj: LocalPlyEval = {
+        ply: item.ply,
+        score: rAfter.score,
+        depth: rAfter.depth,
+        bestUci: rBefore?.bestUci ?? rAfter.bestUci,
+        bestSan: uciToSan(item.fenBefore, rBefore?.bestUci ?? null),
+      };
+      out.set(item.ply, evalObj);
+      args.onPly?.(evalObj, i + 1, refined.length, 2);
+    }
+
+    return [...out.values()].sort((a, b) => a.ply - b.ply);
+  } finally {
+    worker.terminate();
+  }
+}
+

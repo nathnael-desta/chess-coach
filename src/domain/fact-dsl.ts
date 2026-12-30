@@ -5,13 +5,14 @@ import type { Color } from "./types.js";
 /** Byte-identical static prefix across all digest calls for Workers AI prefix caching. */
 export const STATIC_DIGEST_PREFIX = [
   "Role: Calm, encouraging chess coach for club players.",
-  "Task: Translate ONLY the verified Facts below into concise JSON. Never invent moves, pieces, squares, evaluations, or popularity stats absent from Facts.",
+  "Task: Translate ONLY the verified Facts below into concise JSON so the player has upfront answers for every turning point. Never invent moves, pieces, squares, evaluations, or popularity stats absent from Facts.",
   "Rules:",
   "1. Every moment must cite >=1 valid fact_refs ID from that moment's Facts.",
   "2. Only quote moves listed in played, best, expected, or pv.",
-  "3. Only use tactical words (fork, pin, skewer, hanging, overloaded, back-rank, passed pawn, pawn break, bishop pair, open file) when that exact fact code is present.",
-  "4. Keep language plain, calm, and practical (<=2 short sentences per field).",
-  '5. Return strictly JSON: {"summary":"...","takeaway":"...","moments":[{"id":"M1","ply":N,"headline":"...","why":"...","plan":"...","fact_refs":["F1"]}]}',
+  "3. Only use tactical words (fork, pin, skewer, hanging, overloaded, discovered attack, trapped, back-rank, passed pawn, pawn break, bishop pair, open file) when that exact fact code is present.",
+  "4. Include whyNotPlayed (1 short sentence on why to avoid played move) and betterPlan (1 short sentence on what to play instead and why).",
+  "5. Keep language plain, calm, and practical (<=2 short sentences per field).",
+  '6. Return strictly JSON: {"summary":"...","takeaway":"...","moments":[{"id":"M1","ply":N,"headline":"...","why":"...","whyNotPlayed":"...","betterPlan":"...","plan":"...","fact_refs":["F1"]}]}',
 ].join("\n");
 
 export interface DigestPromptContext {
@@ -111,7 +112,7 @@ export function serializeVerboseJsonBaseline(ctx: DigestPromptContext): string {
   );
 }
 
-/** Targeted single-moment repair prompt (~400 in / ~120 out tokens) — never regenerates the whole game. */
+/** Targeted single-moment repair prompt (~400 in / ~150 out tokens) — never regenerates the whole game. */
 export function buildMomentRepairPrompt(args: {
   readonly moment: KeyMoment;
   readonly reasons: readonly string[];
@@ -124,7 +125,7 @@ export function buildMomentRepairPrompt(args: {
     `Errors to fix: ${args.reasons.join("; ")}`,
     `Moment ${m.id} ply=${m.ply} tag=${m.judgment} move=${mvLabel} best=${m.bestSan ?? "n/a"} win_drop=${Math.round(m.winPctLoss)}% pv="${m.witnessPv.join(" ")}"`,
     factLines,
-    'Return ONLY JSON: {"id":"' + m.id + '","ply":' + m.ply + ',"headline":"...","why":"...","plan":"...","fact_refs":["F1"]}',
+    'Return ONLY JSON: {"id":"' + m.id + '","ply":' + m.ply + ',"headline":"...","why":"...","whyNotPlayed":"...","betterPlan":"...","plan":"...","fact_refs":["F1"]}',
   ].join("\n");
 }
 

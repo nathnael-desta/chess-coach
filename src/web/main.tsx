@@ -8,10 +8,11 @@ import {
   RouterProvider,
   useParams,
 } from "@tanstack/react-router";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
+import { findDeepestEcoMatch, loadBrowserEcoTable, type EcoEpdTable } from "../domain/eco-openings.js";
 import { BoardView } from "./components/BoardView.js";
-import { runStockfishInBrowser } from "./engine/stockfish-worker.js";
+import { runFullGameAnalysisInBrowser, runStockfishInBrowser, type LocalPlyEval } from "./engine/stockfish-worker.js";
 import { ActivityIcon, BookIcon, BrandIcon, GamesIcon, TargetIcon } from "./icons.js";
 import "./index.css";
 
@@ -1111,11 +1112,15 @@ type GameDetailMoment = {
   bestSan: string | null;
   judgment: "Inaccuracy" | "Mistake" | "Blunder" | "Study" | "Good";
   winPctLoss: number;
+  clockSec?: number | null;
+  timeSpentSec?: number | null;
   witnessPv: string[];
   studyChapter: string | null;
   studyExpected: string | null;
   studyNote: string | null;
   deterministicFallback: string;
+  whyNotPlayedFallback?: string;
+  betterPlanFallback?: string;
 };
 
 type GameDigestRes = {
@@ -1129,10 +1134,83 @@ type GameDigestRes = {
     ply: number;
     headline: string;
     why: string;
+    whyNotPlayed?: string;
+    betterPlan?: string;
     plan: string;
     status: "verified" | "repaired" | "fallback";
   }[];
 };
+
+type EvalScoreLike = { kind: "cp"; whiteCp: number } | { kind: "mate"; mateIn: number; whiteSign: 1 | -1 } | null;
+
+function scoreToWhitePct(score: EvalScoreLike): number {
+  if (!score) return 50;
+  return score.kind === "mate"
+    ? score.whiteSign > 0 ? 100 : 0
+    : whiteWinPctFromCpLocal(score.whiteCp);
+}
+
+function EvalSparkline(props: {
+  readonly plies: readonly { readonly ply: number; readonly evalAfter: EvalScoreLike; readonly judgment: string | null }[];
+  readonly activePlyNum: number | null;
+  readonly studyDevPly: number | null;
+  readonly localEvals: ReadonlyMap<number, LocalPlyEval>;
+  readonly onSelectIdx: (idx: number) => void;
+}) {
+  const { plies, activePlyNum, studyDevPly, localEvals, onSelectIdx } = props;
+  if (plies.length < 2) return null;
+  const W = 320;
+  const H = 48;
+  const points = plies.map((p, idx) => {
+    const sc = p.evalAfter ?? localEvals.get(p.ply)?.score ?? null;
+    const pct = scoreToWhitePct(sc);
+    const x = (idx / Math.max(1, plies.length - 1)) * W;
+    const y = H - 3 - (pct / 100) * (H - 6);
+    return { x, y, pct, ply: p.ply, idx, judgment: p.judgment };
+  });
+  const lineD = points.map((pt, i) => `${i === 0 ? "M" : "L"}${pt.x.toFixed(1)},${pt.y.toFixed(1)}`).join(" ");
+  const areaD = `${lineD} L${W},${H} L0,${H} Z`;
+  const activePt = points.find((pt) => pt.ply === activePlyNum) ?? null;
+  const hasAnyEval = plies.some((p) => p.evalAfter !== null) || localEvals.size > 0;
+  if (!hasAnyEval) return null;
+
+  return (
+    <div className="eval-spark-wrap" aria-label="Evaluation graph">
+      <svg
+        viewBox={`0 0 ${W} ${H}`}
+        preserveAspectRatio="none"
+        className="eval-spark-svg"
+        role="img"
+        aria-label="Game evaluation over time; click to jump to a move"
+        onClick={(e) => {
+          const rect = e.currentTarget.getBoundingClientRect();
+          const frac = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
+          const idx = Math.round(frac * (plies.length - 1));
+          onSelectIdx(idx);
+        }}
+      >
+        <line x1="0" y1={H / 2} x2={W} y2={H / 2} stroke="#c8cfc8" strokeWidth="1" strokeDasharray="3 3" />
+        <path d={areaD} fill="rgba(26, 35, 34, 0.09)" />
+        <path d={lineD} fill="none" stroke="#1a2322" strokeWidth="1.6" />
+        {points.map((pt) => {
+          const isStudy = studyDevPly === pt.ply;
+          const color = isStudy
+            ? "#29664a"
+            : pt.judgment === "Blunder"
+              ? "#a43831"
+              : pt.judgment === "Mistake"
+                ? "#a86c1a"
+                : null;
+          if (!color) return null;
+          return <circle key={pt.ply} cx={pt.x} cy={pt.y} r="3" fill={color} />;
+        })}
+        {activePt && (
+          <line x1={activePt.x} y1="0" x2={activePt.x} y2={H} stroke="#1d4ed8" strokeWidth="1.8" />
+        )}
+      </svg>
+    </div>
+  );
+}
 
 function GameReviewPage() {
   const { gameId } = useParams({ from: "/games/$gameId" });
@@ -1144,11 +1222,22 @@ function GameReviewPage() {
   const [engineProgress, setEngineProgress] = useState<string | null>(null);
   const [engineError, setEngineError] = useState<string | null>(null);
   const [autoRanEngine, setAutoRanEngine] = useState(false);
+  const [localEvals, setLocalEvals] = useState<Map<number, LocalPlyEval>>(() => new Map());
+  const scanAbortRef = useRef<AbortController | null>(null);
+  const activeChipRef = useRef<HTMLButtonElement | null>(null);
+  const moveStripRef = useRef<HTMLDivElement | null>(null);
+  const [ecoTable, setEcoTable] = useState<EcoEpdTable | null>(null);
+  const [tbResult, setTbResult] = useState<{ fen: string; text: string } | null>(null);
+  const [tbLoading, setTbLoading] = useState(false);
   const [autoDigestTriggered, setAutoDigestTriggered] = useState(false);
   const [liveDigest, setLiveDigest] = useState<GameDigestRes | null>(null);
   const [question, setQuestion] = useState("");
   const [targetStudyId, setTargetStudyId] = useState("");
   const [writebackPreview, setWritebackPreview] = useState<{ pgn: string; readOnlyCopyOnly: boolean } | null>(null);
+
+  useEffect(() => {
+    void loadBrowserEcoTable().then((t) => setEcoTable(t));
+  }, []);
 
   const studiesQ = useQuery({
     queryKey: ["studies"],
@@ -1182,18 +1271,21 @@ function GameReviewPage() {
               };
           plies: {
             ply: number;
+            positionKey: string;
             fenBefore: string;
             fenAfter: string;
             san: string;
+            playedUci?: string | null;
             mover: "white" | "black";
             winPctLoss: number;
-            evalBefore: { kind: "cp"; whiteCp: number } | { kind: "mate"; mateIn: number; whiteSign: 1 | -1 } | null;
-            evalAfter: { kind: "cp"; whiteCp: number } | { kind: "mate"; mateIn: number; whiteSign: 1 | -1 } | null;
+            evalBefore: EvalScoreLike;
+            evalAfter: EvalScoreLike;
             bestUci: string | null;
             bestSan: string | null;
             variation: string[];
             judgment: "Inaccuracy" | "Mistake" | "Blunder" | null;
             clockSec: number | null;
+            timeSpentSec?: number | null;
           }[];
         };
         scoreSummary: { white: GameDetailScoreSide; black: GameDetailScoreSide };
@@ -1223,11 +1315,17 @@ function GameReviewPage() {
   });
 
   useEffect(() => {
+    scanAbortRef.current?.abort();
     setAutoDigestTriggered(false);
     setAutoRanEngine(false);
     setLiveDigest(null);
+    setLocalEvals(new Map());
+    setTbResult(null);
     setPlyIdx(null);
     setRevealedPlys([]);
+    return () => {
+      scanAbortRef.current?.abort();
+    };
   }, [gameId]);
 
   useEffect(() => {
@@ -1255,6 +1353,48 @@ function GameReviewPage() {
     }
   }, [gameQ.data, plyIdx, autoDigestTriggered]);
 
+  // Keyboard navigation (← / → step, Home / End jump, b / m next blunder/mistake)
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const tag = (e.target as HTMLElement | null)?.tagName;
+      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+      const plies = gameQ.data?.game.plies ?? [];
+      if (plies.length === 0) return;
+      if (e.key === "ArrowLeft") {
+        e.preventDefault();
+        setPlyIdx((p) => Math.max(0, (p ?? 0) - 1));
+      } else if (e.key === "ArrowRight") {
+        e.preventDefault();
+        setPlyIdx((p) => Math.min(plies.length - 1, (p ?? 0) + 1));
+      } else if (e.key === "Home") {
+        e.preventDefault();
+        setPlyIdx(0);
+      } else if (e.key === "End") {
+        e.preventDefault();
+        setPlyIdx(plies.length - 1);
+      } else if (e.key === "b" || e.key === "m") {
+        const want = e.key === "b" ? "Blunder" : "Mistake";
+        const cur = plyIdx ?? 0;
+        const nextIdx =
+          plies.findIndex((pl, idx) => idx > cur && pl.judgment === want) !== -1
+            ? plies.findIndex((pl, idx) => idx > cur && pl.judgment === want)
+            : plies.findIndex((pl) => pl.judgment === want);
+        if (nextIdx >= 0) setPlyIdx(nextIdx);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [gameQ.data, plyIdx]);
+
+  // Keep active chip centered inside the horizontal move strip without scrolling the outer page
+  useEffect(() => {
+    const strip = moveStripRef.current;
+    const chip = activeChipRef.current;
+    if (!strip || !chip) return;
+    const target = chip.offsetLeft - strip.clientWidth / 2 + chip.clientWidth / 2;
+    strip.scrollLeft = Math.max(0, target);
+  }, [plyIdx]);
+
   const activePly = useMemo(() => {
     const plies = gameQ.data?.game.plies ?? [];
     if (plies.length === 0) return null;
@@ -1262,12 +1402,20 @@ function GameReviewPage() {
     return plies[i] ?? null;
   }, [gameQ.data, plyIdx]);
 
+  const ecoOpening = useMemo(() => {
+    const plies = gameQ.data?.game.plies ?? [];
+    if (!ecoTable || plies.length === 0) return null;
+    return findDeepestEcoMatch(
+      ecoTable,
+      plies.slice(0, 24).map((p) => p.positionKey),
+    );
+  }, [ecoTable, gameQ.data]);
+
   const runBrowserEngine = async (targetFen?: string, silent?: boolean) => {
     const fenToRun = targetFen ?? activePly?.fenBefore;
     if (!fenToRun) return;
     setEngineError(null);
-    if (!silent) setEngineProgress("Analyzing position…");
-    else setEngineProgress("Checking locally (SF19)…");
+    setEngineProgress(silent ? "Checking locally (SF19)…" : "Analyzing position…");
     try {
       const analysis = await runStockfishInBrowser({
         fen: fenToRun,
@@ -1286,16 +1434,73 @@ function GameReviewPage() {
     }
   };
 
-  // Zero-click background SF19 check on unanalyzed games
+  const runFullSweep = async () => {
+    const plies = gameQ.data?.game.plies ?? [];
+    if (plies.length === 0) return;
+    scanAbortRef.current?.abort();
+    const ctrl = new AbortController();
+    scanAbortRef.current = ctrl;
+    setEngineError(null);
+    setEngineProgress("Starting local scan…");
+    try {
+      const results = await runFullGameAnalysisInBrowser({
+        plies,
+        ecoBookKeys: ecoTable ?? undefined,
+        signal: ctrl.signal,
+        onPly: (ev, done, total, pass) => {
+          setLocalEvals((prev) => {
+            const next = new Map(prev);
+            next.set(ev.ply, ev);
+            return next;
+          });
+          setEngineProgress(
+            pass === 1 ? `Local scan ${done}/${total} · d${ev.depth}` : `Refining ${done}/${total} · d${ev.depth}`,
+          );
+        },
+      });
+      if (!ctrl.signal.aborted) {
+        setEngineProgress(`Local scan ready (${results.length} plies)`);
+      }
+    } catch (err) {
+      if (!ctrl.signal.aborted) {
+        setEngineError(err instanceof Error ? err.message : "Local scan failed");
+        setEngineProgress(null);
+      }
+    }
+  };
+
+  // Zero-click background two-pass SF19 Lite sweep on unanalyzed games
   useEffect(() => {
     if (!gameQ.data || autoRanEngine || gameQ.data.game.hasLichessAnalysis) return;
-    const firstFen = gameQ.data.keyMoments[0]
-      ? gameQ.data.game.plies[Math.max(0, gameQ.data.keyMoments[0].ply - 1)]?.fenBefore
-      : gameQ.data.game.plies[0]?.fenBefore;
-    if (!firstFen) return;
     setAutoRanEngine(true);
-    void runBrowserEngine(firstFen, true);
+    void runFullSweep();
   }, [gameQ.data, autoRanEngine]);
+
+  const checkTablebase = async (fen: string) => {
+    setTbLoading(true);
+    try {
+      const res = await apiJson<{
+        available: boolean;
+        category?: string;
+        dtz?: number | null;
+        bestMoves?: { san?: string; category?: string; dtz?: number | null }[];
+        reason?: string;
+      }>(`/api/tablebase?fen=${encodeURIComponent(fen)}`);
+      if (!res.available) {
+        setTbResult({ fen, text: `Tablebase unavailable: ${res.reason ?? "miss"}.` });
+      } else {
+        const top = res.bestMoves?.[0];
+        setTbResult({
+          fen,
+          text: `Exact endgame verdict: ${res.category}${res.dtz != null ? ` (DTZ ${Math.abs(res.dtz)})` : ""}${top?.san ? ` · Best: ${top.san}` : ""}.`,
+        });
+      }
+    } catch {
+      setTbResult({ fen, text: "Could not reach tablebase right now." });
+    } finally {
+      setTbLoading(false);
+    }
+  };
 
   const askCoach = useMutation({
     mutationFn: () => {
@@ -1332,12 +1537,16 @@ function GameReviewPage() {
   const myScore = game.playerColor === "white" ? scoreSummary.white : scoreSummary.black;
   const activeDigest = liveDigest ?? gameQ.data.cachedDigest;
   const digestById = new Map((activeDigest?.moments ?? []).map((m) => [m.id, m]));
-  const currentScore = activePly?.evalBefore ?? activePly?.evalAfter ?? null;
-  const whiteRibbonPct = currentScore
-    ? currentScore.kind === "mate"
-      ? currentScore.whiteSign > 0 ? 100 : 0
-      : whiteWinPctFromCpLocal(currentScore.whiteCp)
-    : 50;
+  const localForActive = activePly ? localEvals.get(activePly.ply) : undefined;
+  const currentScore: EvalScoreLike = activePly?.evalBefore ?? activePly?.evalAfter ?? localForActive?.score ?? null;
+  const whiteRibbonPct = scoreToWhitePct(currentScore);
+  const pieceCount = activePly
+    ? (activePly.fenBefore.split(" ")[0] ?? "").match(/[pnbrqkPNBRQK]/g)?.length ?? 32
+    : 32;
+
+  const activeMoment = activePly ? keyMoments.find((km) => km.ply === activePly.ply) ?? null : null;
+  const activeDm = activeMoment ? digestById.get(activeMoment.id) ?? null : null;
+  const studyDevPly = game.deviation.kind !== "none" ? game.deviation.ply : null;
 
   const isHintHidden = Boolean(
     hideHints &&
@@ -1351,21 +1560,35 @@ function GameReviewPage() {
     if (game.deviation.kind !== "none" && game.deviation.ply === activePly.ply) {
       boardShapes.push(...game.deviation.expected.shapes);
     }
-    if (activePly.bestUci && activePly.bestUci.length >= 4 && activePly.judgment) {
-      boardShapes.push(`G${activePly.bestUci.slice(0, 4)}`);
+    const bestUci = activePly.bestUci ?? localForActive?.bestUci ?? null;
+    if (activePly.playedUci && activePly.playedUci.length >= 4 && activePly.judgment) {
+      const brush = activePly.judgment === "Inaccuracy" ? "Y" : "R";
+      boardShapes.push(`${brush}${activePly.playedUci.slice(0, 4)}`);
+    }
+    if (bestUci && bestUci.length >= 4 && (activePly.judgment || localForActive)) {
+      boardShapes.push(`G${bestUci.slice(0, 4)}`);
     }
   }
+
+  const jumpToNextFlagged = () => {
+    const cur = activePly?.ply ?? 0;
+    const next = keyMoments.find((km) => km.ply > cur) ?? keyMoments[0];
+    if (next) setPlyIdx(Math.max(0, next.ply - 1));
+  };
 
   return (
     <div>
       <div className="page-head">
         <div>
           <h1 className="page-title" style={{ fontSize: "clamp(1.45rem, 3vw, 1.95rem)" }}>
-            {game.openingName ?? game.id}
+            {game.openingName ?? ecoOpening?.name ?? game.id}
           </h1>
-          <p className="page-sub">
-            Playing {game.playerColor}, {game.plies.length} half-moves
-            {!game.hasLichessAnalysis && " · no Lichess eval yet"}
+          <p className="page-sub" style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+            {ecoOpening && <span className="eco-badge">{ecoOpening.eco} · {ecoOpening.name}</span>}
+            <span>
+              Playing {game.playerColor}, {game.plies.length} half-moves
+              {!game.hasLichessAnalysis && " · local SF19 scan"}
+            </span>
           </p>
         </div>
         <div className="row">
@@ -1395,7 +1618,15 @@ function GameReviewPage() {
               <BoardView fen={activePly.fenBefore} orientation={game.playerColor} shapes={boardShapes} />
             )}
 
-            <div className="row" style={{ justifyContent: "center", marginTop: 12 }}>
+            <EvalSparkline
+              plies={game.plies}
+              activePlyNum={activePly?.ply ?? null}
+              studyDevPly={studyDevPly}
+              localEvals={localEvals}
+              onSelectIdx={(idx) => setPlyIdx(idx)}
+            />
+
+            <div className="row" style={{ justifyContent: "center", marginTop: 10 }}>
               <button className="secondary sm" onClick={() => setPlyIdx((p) => Math.max(0, (p ?? 0) - 1))}>
                 Prev
               </button>
@@ -1411,12 +1642,50 @@ function GameReviewPage() {
               </button>
             </div>
 
-            <div className="between" style={{ marginTop: 10 }}>
+            <div ref={moveStripRef} className="move-strip" aria-label="Game moves">
+              {game.plies.map((pl, idx) => {
+                const isActive = activePly?.ply === pl.ply;
+                const isStudy = studyDevPly === pl.ply;
+                const glyph =
+                  pl.judgment === "Blunder"
+                    ? "??"
+                    : pl.judgment === "Mistake"
+                      ? "?"
+                      : pl.judgment === "Inaccuracy"
+                        ? "?!"
+                        : isStudy
+                          ? "•"
+                          : "";
+                const glyphCls =
+                  pl.judgment === "Blunder"
+                    ? "glyph-blunder"
+                    : pl.judgment === "Mistake"
+                      ? "glyph-mistake"
+                      : pl.judgment === "Inaccuracy"
+                        ? "glyph-inacc"
+                        : "glyph-study";
+                return (
+                  <button
+                    key={pl.ply}
+                    ref={isActive ? activeChipRef : null}
+                    type="button"
+                    className={`move-chip ${isActive ? "active" : ""}`}
+                    onClick={() => setPlyIdx(idx)}
+                  >
+                    {pl.mover === "white" && <span className="move-chip-num">{Math.ceil(pl.ply / 2)}.</span>}
+                    <span>{pl.san}</span>
+                    {glyph && <span className={glyphCls}>{glyph}</span>}
+                  </button>
+                );
+              })}
+            </div>
+
+            <div className="between" style={{ marginTop: 8, gap: 6 }}>
               <button className="ghost sm" onClick={() => runBrowserEngine()}>
                 Check position (SF19)
               </button>
               {engineProgress && (
-                <span className="muted" style={{ fontSize: "0.78rem" }}>{engineProgress}</span>
+                <span className="muted" style={{ fontSize: "0.76rem" }}>{engineProgress}</span>
               )}
             </div>
             {engineError && <p className="tag bad wrap-tag" style={{ marginTop: 8 }}>{engineError}</p>}
@@ -1445,6 +1714,130 @@ function GameReviewPage() {
             </div>
           </section>
 
+          {/* Integrated upfront explanation for the currently displayed move (zero extra clicks) */}
+          {activeMoment ? (
+            <section className="step-explain-card" aria-label="Current move explanation">
+              <div className="moment-top">
+                <span className="row" style={{ gap: 7, flexWrap: "nowrap" }}>
+                  <span
+                    className={`dot ${
+                      activeMoment.judgment === "Blunder"
+                        ? "blunder"
+                        : activeMoment.judgment === "Mistake"
+                          ? "mistake"
+                          : activeMoment.judgment === "Study"
+                            ? "study"
+                            : activeMoment.judgment === "Inaccuracy"
+                              ? "inacc"
+                              : "good"
+                    }`}
+                  />
+                  <strong className="code-text">
+                    {activeMoment.moveNumber}
+                    {activeMoment.mover === "white" ? "." : "..."}
+                    {activeMoment.playedSan}
+                  </strong>
+                  {!isHintHidden && activeMoment.bestSan && activeMoment.bestSan !== activeMoment.playedSan && (
+                    <span className="muted code-text">→ {activeMoment.bestSan}</span>
+                  )}
+                </span>
+                <span className="row" style={{ gap: 6, flexWrap: "nowrap" }}>
+                  {activePly?.timeSpentSec != null && (
+                    <span className="tag tabular">{Math.round(activePly.timeSpentSec)}s</span>
+                  )}
+                  <span
+                    className={`tag ${
+                      activeMoment.judgment === "Blunder"
+                        ? "bad"
+                        : activeMoment.judgment === "Mistake"
+                          ? "warn"
+                          : activeMoment.judgment === "Study"
+                            ? "good"
+                            : ""
+                    }`}
+                  >
+                    {activeMoment.judgment}
+                  </span>
+                </span>
+              </div>
+
+              {isHintHidden ? (
+                <div className="between" style={{ marginTop: 8 }}>
+                  <span className="muted" style={{ fontSize: "0.86rem" }}>
+                    Spot the stronger move before revealing the coach&rsquo;s note.
+                  </span>
+                  <button
+                    className="secondary sm"
+                    onClick={() => setRevealedPlys((prev) => [...prev, activeMoment.ply])}
+                  >
+                    Show answer
+                  </button>
+                </div>
+              ) : (
+                <>
+                  <div className="moment-headline" style={{ marginTop: 4 }}>
+                    {activeDm?.headline ?? `Move ${activeMoment.moveNumber} (${activeMoment.playedSan})`}
+                  </div>
+                  <div className="step-callouts">
+                    <div className="step-callout avoid">
+                      <strong>
+                        {activeMoment.judgment === "Study" && activeMoment.mover !== game.playerColor
+                          ? "What changed:"
+                          : `Why avoid ${activeMoment.playedSan}:`}
+                      </strong>{" "}
+                      {activeDm?.whyNotPlayed || activeMoment.whyNotPlayedFallback || activeDm?.why || activeMoment.deterministicFallback}
+                    </div>
+                    <div className="step-callout try">
+                      <strong>
+                        {activeMoment.judgment === "Study" && activeMoment.mover !== game.playerColor
+                          ? "How to respond:"
+                          : `Try ${activeMoment.bestSan ?? activeMoment.studyExpected ?? "a safer move"} instead:`}
+                      </strong>{" "}
+                      {activeDm?.betterPlan || activeMoment.betterPlanFallback || activeDm?.plan || "Check threats before committing."}
+                    </div>
+                  </div>
+                  {activeMoment.studyNote && (
+                    <blockquote className="study-quote" style={{ fontSize: "0.86rem", marginTop: 8 }}>
+                      &ldquo;{activeMoment.studyNote}&rdquo;
+                    </blockquote>
+                  )}
+                  {activeMoment.witnessPv.length > 0 && (
+                    <div className="pv-strip">Line: {activeMoment.witnessPv.slice(0, 6).join(" ")}</div>
+                  )}
+                </>
+              )}
+              {pieceCount <= 7 && activePly && (
+                <div style={{ marginTop: 8 }}>
+                  <button className="ghost sm" disabled={tbLoading} onClick={() => checkTablebase(activePly.fenBefore)}>
+                    {tbLoading ? "Checking tablebase…" : "Check tablebase (≤7 pcs)"}
+                  </button>
+                  {tbResult?.fen === activePly.fenBefore && <div className="tb-box">{tbResult.text}</div>}
+                </div>
+              )}
+            </section>
+          ) : (
+            <section className="step-explain-card calm" aria-label="Current move status">
+              <span className="muted" style={{ fontSize: "0.85rem" }}>
+                Move {Math.ceil((activePly?.ply ?? 1) / 2)} ({activePly?.san ?? "—"}) · no major swing flagged here.
+              </span>
+              <div className="row" style={{ gap: 6 }}>
+                {pieceCount <= 7 && activePly && (
+                  <button className="ghost sm" disabled={tbLoading} onClick={() => checkTablebase(activePly.fenBefore)}>
+                    {tbLoading ? "Checking…" : "Tablebase"}
+                  </button>
+                )}
+                {keyMoments.length > 0 && (
+                  <button className="secondary sm" onClick={jumpToNextFlagged}>
+                    Next turning point
+                  </button>
+                )}
+              </div>
+              {pieceCount <= 7 && activePly && tbResult?.fen === activePly.fenBefore && (
+                <div className="tb-box" style={{ width: "100%" }}>{tbResult.text}</div>
+              )}
+            </section>
+          )}
+
           <section className="ledger-section">
             <div className="ledger-head">
               <div className="between" style={{ width: "100%", flexWrap: "nowrap" }}>
@@ -1472,7 +1865,7 @@ function GameReviewPage() {
                 </p>
               ) : digestMut.isPending ? (
                 <p className="muted" style={{ margin: "2px 0 0", fontSize: "0.86rem" }}>
-                  Preparing calm coaching notes…
+                  Preparing upfront notes for every turning point…
                 </p>
               ) : null}
             </div>
@@ -1544,14 +1937,11 @@ function GameReviewPage() {
                       <>
                         <div className="moment-headline">{dm?.headline ?? `Move ${km.moveNumber} (${km.playedSan})`}</div>
                         <p className="moment-body">{dm?.why ?? km.deterministicFallback}</p>
-                        {dm?.plan && <p className="moment-plan">{dm.plan}</p>}
-                        {km.studyNote && (
-                          <blockquote className="study-quote" style={{ fontSize: "0.86rem", marginTop: 6 }}>
-                            &ldquo;{km.studyNote}&rdquo;
-                          </blockquote>
+                        {(dm?.whyNotPlayed || km.whyNotPlayedFallback) && (
+                          <p className="moment-why-not">Avoid: {dm?.whyNotPlayed || km.whyNotPlayedFallback}</p>
                         )}
-                        {km.witnessPv.length > 0 && (
-                          <div className="pv-strip">Line: {km.witnessPv.slice(0, 6).join(" ")}</div>
+                        {(dm?.betterPlan || km.betterPlanFallback) && (
+                          <p className="moment-better">Better: {dm?.betterPlan || km.betterPlanFallback}</p>
                         )}
                       </>
                     )}

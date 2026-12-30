@@ -1,6 +1,7 @@
 import { makeFen } from "chessops/fen";
 import { parsePgn, startingPosition } from "chessops/pgn";
 import { parseSan } from "chessops/san";
+import { makeUci } from "chessops/util";
 import { asWhiteCp, countPieces, scoreToMoverWinPct } from "./chess-boundary.js";
 import type {
   Color,
@@ -57,6 +58,7 @@ export interface NormalizedPly {
   readonly fenBefore: ValidatedFen;
   readonly fenAfter: ValidatedFen;
   readonly san: SanMove;
+  readonly playedUci: string | null;
   readonly mover: Color;
   readonly evalBefore: EngineScore | null;
   readonly evalAfter: EngineScore | null;
@@ -108,6 +110,7 @@ export function parseGamePlies(args: {
     const mover: Color = pos.turn;
     const fenBefore = makeFen(pos.toSetup()) as ValidatedFen;
     const positionKey = makeFen(pos.toSetup(), { epd: true }) as PositionKey;
+    const playedUci = makeUci(move);
     pos.play(move);
     const fenAfter = makeFen(pos.toSetup()) as ValidatedFen;
 
@@ -155,6 +158,7 @@ export function parseGamePlies(args: {
       fenBefore,
       fenAfter,
       san: child.data.san as SanMove,
+      playedUci,
       mover,
       evalBefore,
       evalAfter,

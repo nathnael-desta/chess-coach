@@ -52,7 +52,7 @@ import type { AppConfig, KvLike, SqlStore, WorkersAiBinding } from "./env.js";
 import { LICHESS_USER_AGENT, type LichessAdapter } from "./lichess.js";
 
 const SESSION_COOKIE = "chess_coach_session";
-const DIGEST_DSL_VERSION = "v1";
+const DIGEST_DSL_VERSION = "v2";
 
 export interface AppDeps {
   readonly store: SqlStore;
@@ -971,7 +971,7 @@ export function createApp(deps: AppDeps) {
     const deviation = JSON.parse(row.deviation_json) as Deviation;
     const playerColor = row.player_color === "black" ? "black" : "white";
     const scoreSummary = computeGameScoreSummary({ plies, meta });
-    const keyMoments = extractKeyMoments({ plies, playerColor, deviation, maxMoments: 5 });
+    const keyMoments = extractKeyMoments({ plies, playerColor, deviation, maxMoments: 10 });
     const packet = packetRow ? (JSON.parse(packetRow.packet_json) as EvidencePacket) : null;
 
     const latestDigestRow = await deps.store.first<{ digest_json: string; cache_key: string; created_at: number }>(
@@ -1064,7 +1064,7 @@ export function createApp(deps: AppDeps) {
     const deviation = JSON.parse(row.deviation_json) as Deviation;
     const playerColor = row.player_color === "black" ? "black" : "white";
     const scoreSummary = computeGameScoreSummary({ plies, meta });
-    const keyMoments = extractKeyMoments({ plies, playerColor, deviation, maxMoments: 5 });
+    const keyMoments = extractKeyMoments({ plies, playerColor, deviation, maxMoments: 10 });
 
     const digest = await generateGameDigest({
       context: {

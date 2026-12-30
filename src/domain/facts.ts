@@ -30,6 +30,7 @@ export type FactCode =
   | "BACK_RANK"
   | "CHECKMATE_THREAT"
   | "MATERIAL_LOSS"
+  | "TRAPPED_PIECE"
   | "OVERLOADED_DEFENDER"
   | "PAWN_BREAK"
   | "OPEN_FILE"
@@ -88,6 +89,8 @@ export interface KeyMoment {
   readonly studyNote: string | null;
   readonly facts: readonly VerifiedFact[];
   readonly deterministicFallback: string;
+  readonly whyNotPlayedFallback?: string;
+  readonly betterPlanFallback?: string;
 }
 
 const PIECE_VAL: Record<"pawn" | "knight" | "bishop" | "rook" | "queen" | "king", number> = {
@@ -251,6 +254,106 @@ function detectAbsolutePin(pos: Chess, color: Color): { pinner: string; pinned: 
       if (ap && attacks(ap, aSq, occWithout).has(kingSq)) {
         return { pinner: sqName(aSq), pinned: sqName(sq), king: sqName(kingSq) };
       }
+    }
+  }
+  return null;
+}
+
+/** Detects an active skewer by side `color` attacking a high-value enemy piece with a lesser valuable target behind it. */
+function detectSkewer(pos: Chess, color: Color): { attacker: string; front: string; behind: string } | null {
+  const opp: Color = color === "white" ? "black" : "white";
+  const occ = pos.board.occupied;
+  const sliders = pos.board[color].intersect(pos.board.bishop.union(pos.board.rook).union(pos.board.queen));
+  for (const aSq of sliders) {
+    const ap = pos.board.get(aSq);
+    if (!ap) continue;
+    const hits = attacks(ap, aSq, occ).intersect(pos.board[opp]);
+    for (const firstSq of hits) {
+      const fp = pos.board.get(firstSq);
+      if (!fp || (fp.role !== "king" && fp.role !== "queen" && fp.role !== "rook")) continue;
+      const df = Math.sign(squareFile(firstSq) - squareFile(aSq));
+      const dr = Math.sign(squareRank(firstSq) - squareRank(aSq));
+      let f = squareFile(firstSq) + df;
+      let r = squareRank(firstSq) + dr;
+      while (f >= 0 && f < 8 && r >= 0 && r < 8) {
+        const sq = r * 8 + f;
+        const bp = pos.board.get(sq);
+        if (bp) {
+          if (
+            bp.color === opp &&
+            PIECE_VAL[bp.role] < PIECE_VAL[fp.role] &&
+            (PIECE_VAL[bp.role] >= 3 || attackersTo(pos, sq, opp, occ).length === 0)
+          ) {
+            return { attacker: sqName(aSq), front: sqName(firstSq), behind: sqName(sq) };
+          }
+          break;
+        }
+        f += df;
+        r += dr;
+      }
+    }
+  }
+  return null;
+}
+
+/** Detects a discovered attack threat where vacating one piece exposes an enemy king or queen to a slider. */
+function detectDiscoveredAttack(pos: Chess, color: Color): { blocker: string; slider: string; target: string } | null {
+  const opp: Color = color === "white" ? "black" : "white";
+  const occ = pos.board.occupied;
+  const sliders = pos.board[color].intersect(pos.board.bishop.union(pos.board.rook).union(pos.board.queen));
+  const targets = pos.board[opp].intersect(pos.board.king.union(pos.board.queen));
+  for (const sSq of sliders) {
+    const sp = pos.board.get(sSq);
+    if (!sp) continue;
+    for (const tSq of targets) {
+      const line = ray(sSq, tSq);
+      if (line.isEmpty()) continue;
+      if (!attacks(sp, sSq, SquareSet.empty()).has(tSq)) continue;
+      const blockers = between(sSq, tSq).intersect(occ);
+      if (blockers.size() !== 1) continue;
+      const bSq = blockers.first();
+      if (bSq === undefined) continue;
+      const bp = pos.board.get(bSq);
+      if (!bp || bp.color !== color || bp.role === "king") continue;
+      if (isPinnedToOwnKing(pos, bSq, color)) continue;
+      return { blocker: sqName(bSq), slider: sqName(sSq), target: sqName(tSq) };
+    }
+  }
+  return null;
+}
+
+/** Detects an attacked minor/major piece with zero safe escape squares. */
+function detectTrappedPiece(pos: Chess, victimColor: Color): { sq: string; role: string } | null {
+  const opp: Color = victimColor === "white" ? "black" : "white";
+  const fenParts = makeFen(pos.toSetup()).split(" ");
+  fenParts[1] = victimColor === "white" ? "w" : "b";
+  fenParts[3] = "-";
+  const flipped = parsePos(fenParts.join(" "));
+  if (!flipped || flipped.isCheck()) return null;
+
+  const occ = pos.board.occupied;
+  const allDests = flipped.allDests();
+  for (const sq of pos.board[victimColor]) {
+    const p = pos.board.get(sq);
+    if (!p || p.role === "pawn" || p.role === "king") continue;
+    const atks = attackersTo(pos, sq, opp, occ);
+    if (atks.length === 0) continue;
+    const dests = allDests.get(sq);
+    if (!dests || dests.isEmpty()) {
+      return { sq: sqName(sq), role: p.role };
+    }
+    let hasSafeEscape = false;
+    for (const dest of dests) {
+      const trial = flipped.clone();
+      trial.play({ from: sq, to: dest });
+      const oppAtks = attackersTo(trial, dest, opp, trial.board.occupied);
+      if (oppAtks.length === 0 || computeSee(trial, dest, oppAtks[0]!) <= 0) {
+        hasSafeEscape = true;
+        break;
+      }
+    }
+    if (!hasSafeEscape) {
+      return { sq: sqName(sq), role: p.role };
     }
   }
   return null;
@@ -450,6 +553,45 @@ export function extractMomentFacts(args: {
       });
     }
 
+    const skewer = detectSkewer(afterPos, opp);
+    if (skewer && ply.winPctLoss >= 5) {
+      push({
+        category: "tactic_refutation",
+        code: "SKEWER",
+        plyScope: "after_played",
+        pvFrom: "after_played",
+        actors: [skewer.attacker, skewer.front, skewer.behind],
+        pv: [],
+        summary: `Opponent piece on ${skewer.attacker} skewers ${skewer.front} with ${skewer.behind} behind it.`,
+      });
+    }
+
+    const disc = detectDiscoveredAttack(afterPos, opp);
+    if (disc && ply.winPctLoss >= 8) {
+      push({
+        category: "tactic_refutation",
+        code: "DISCOVERED_ATTACK",
+        plyScope: "after_played",
+        pvFrom: "after_played",
+        actors: [disc.blocker, disc.slider, disc.target],
+        pv: [],
+        summary: `Moving ${disc.blocker} opens a discovered attack from ${disc.slider} toward ${disc.target}.`,
+      });
+    }
+
+    const trapped = ply.winPctLoss >= 8 ? detectTrappedPiece(afterPos, ply.mover) : null;
+    if (trapped) {
+      push({
+        category: "tactic_refutation",
+        code: "TRAPPED_PIECE",
+        plyScope: "after_played",
+        pvFrom: "after_played",
+        actors: [trapped.sq],
+        pv: [],
+        summary: `The ${trapped.role} on ${trapped.sq} is trapped with no safe retreat.`,
+      });
+    }
+
     const hanging = detectHangingTargets(afterPos, opp);
     if (hanging.length > 0 && (ply.winPctLoss >= 5 || afterMotifs.hangingMineCount > rootMotifs.hangingOppCount)) {
       const h = hanging[0]!;
@@ -642,7 +784,7 @@ export function extractKeyMoments(args: {
   readonly deviation: Deviation;
   readonly maxMoments?: number;
 }): KeyMoment[] {
-  const maxMoments = Math.max(1, Math.min(6, args.maxMoments ?? 5));
+  const maxMoments = Math.max(1, Math.min(10, args.maxMoments ?? 10));
   const candidates: { ply: NormalizedPly; priority: number; tag: JudgmentName | "Study" | "Good" }[] = [];
 
   for (const p of args.plies) {
@@ -683,6 +825,26 @@ export function extractKeyMoments(args: {
     const studyNote = isDev ? (args.deviation.expected.notesVerbatim[0] ?? null) : null;
     const witnessPv = validatePvFromFen(p.fenBefore, p.variation.length > 0 ? p.variation : p.bestSan ? [p.bestSan] : []);
     const moveNumber = Math.ceil(p.ply / 2);
+    const isOppDev = facts.some((f) => f.code === "OPP_DEV");
+    const primaryTactic = facts.find((f) => f.category === "tactic_refutation" || f.category === "piece_function");
+    const whyNotPlayedFallback =
+      item.tag === "Study" && isOppDev
+        ? `Opponent played ${p.san}, stepping away from your "${studyChapter ?? "Study"}" notes.`
+        : item.tag === "Study" && studyExpected
+          ? `${p.san} leaves your "${studyChapter ?? "Study"}" plan early (expected ${studyExpected}).`
+          : primaryTactic
+            ? `After ${p.san}, ${primaryTactic.summary.charAt(0).toLowerCase()}${primaryTactic.summary.slice(1)}`
+            : p.winPctLoss >= 3
+              ? `${p.san} lost about ${Math.round(p.winPctLoss)}% winning chances.`
+              : `${p.san} gave up a little edge compared to the top move.`;
+    const betterPlanFallback =
+      item.tag === "Study" && !isOppDev && studyExpected
+        ? `Stay in your "${studyChapter ?? "Study"}" preparation with ${studyExpected}.`
+        : p.bestSan && p.bestSan !== p.san
+          ? witnessPv.length > 1
+            ? `Follows ${witnessPv.slice(0, 4).join(" ")}.`
+            : `Keeps stronger control than ${p.san}.`
+          : "Check opponent forcing checks and captures before committing.";
 
     const momentBase = {
       moveNumber,
@@ -719,6 +881,8 @@ export function extractKeyMoments(args: {
       studyNote,
       facts,
       deterministicFallback: renderMomentFallback(momentBase),
+      whyNotPlayedFallback,
+      betterPlanFallback,
     };
   });
 }
