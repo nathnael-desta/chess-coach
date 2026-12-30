@@ -9,8 +9,9 @@ import type {
   FaithfulnessVerdict,
 } from "./types.js";
 
-const SQUARE_CTX_RE = /\b(?:on|at|to|from|targets?|protects?|defends?|attacks?|controls?|occupies|square|weak(?:ness)?(?:\s+on)?|pawn\s+on|piece\s+on|king\s+on|queen\s+on|rook\s+on|bishop\s+on|knight\s+on)\s+([a-h][1-8])\b/gi;
+const SQUARE_CTX_RE = /\b(?:on|at|to|from|targets?|protects?|defends?|attacks?|pressures?|hits?|pins?|skewers?|eyes?|covers?|threatens?|controls?|occupies|square|weak(?:ness)?(?:\s+on)?|pawn\s+on|piece\s+on|king\s+on|queen\s+on|rook\s+on|bishop\s+on|knight\s+on)\s+([a-h][1-8])\b/gi;
 const SAN_TOKEN_RE = /\b(O-O-O|O-O|[KQRBN][a-h]?[1-8]?x?[a-h][1-8](?:=[QRBN])?[+#]?|[a-h]x[a-h][1-8](?:=[QRBN])?[+#]?|[a-h][1-8](?:=[QRBN])?[+#]?)\b/g;
+const MATE_CLAIM_RE = /\b(?:forced\s+(?:check)?mate|forces?\s+(?:check)?mate|mate\s+in\s+\d+|checkmate\s+in\s+\d+)\b/i;
 
 function extractSquareContextRanges(text: string): { start: number; end: number }[] {
   const ranges: { start: number; end: number }[] = [];
@@ -86,6 +87,14 @@ export function verifyCoachingNote(args: {
       reasons.push(
         `Evaluation verdict mismatch: claimed "${draft.claims.evalVerdict}" vs engine "${actualVerdict}"`,
       );
+    }
+    const mateMatch = draft.text.match(MATE_CLAIM_RE);
+    if (mateMatch && topLine.score.kind !== "mate") {
+      const idx = mateMatch.index ?? 0;
+      const prefix = draft.text.slice(Math.max(0, idx - 18), idx).toLowerCase();
+      if (!/\b(?:no|not|avoids?|prevents?|without|misses?)\s+$/.test(prefix)) {
+        reasons.push(`Ungrounded forced-mate claim "${mateMatch[0]}" without mate score from engine.`);
+      }
     }
   }
 

@@ -8,7 +8,7 @@ import {
 } from "../domain/chess-boundary.js";
 import { findFirstDeviation, parseGamePlies, type RawLichessEval } from "../domain/deviation.js";
 import { assemblePacket, renderDeterministicNote } from "../domain/evidence.js";
-import { extractMotifs } from "../domain/motifs.js";
+import { activeMotifBackend, extractMotifsFast } from "../domain/blood-motifs.js";
 import {
   accumulateLeaks,
   applyLiveGameFsrs,
@@ -192,6 +192,7 @@ export function createApp(deps: AppDeps) {
       service: "chess-coach",
       env: deps.config.APP_ENV,
       aiDefault: deps.ai ? "cloudflare_workers_ai" : "deterministic_template",
+      motifBackend: activeMotifBackend(),
       devAuthEnabled: deps.config.DEV_AUTH_BYPASS === "true" && deps.config.APP_ENV !== "production",
     }),
   );
@@ -453,7 +454,7 @@ export function createApp(deps: AppDeps) {
         .map((m) => ({
           ply: m.ply,
           winPctLoss: m.winPctLoss,
-          motifs: extractMotifs(m.fenBefore),
+          motifs: extractMotifsFast(m.fenBefore),
         }));
       const buckets = accumulateLeaks(emptyLeakBuckets(), deviation, significant);
       const devPlyLoss =

@@ -90,12 +90,13 @@ node bench-motifs-and-personalization.mjs
    - *Key takeaway:* Blood v3 is within **~70 ns/pos** (`4.40 ms` vs `3.97 ms`) of Rust v3, beats Rust on raw WASM size in v2 (`4,991 B` vs `5,183 B`), and beat `rust_v2_3` (`5.32 ms` vs `5.62 ms`). Shipped `blood_v3_3.wasm` in `src/domain/blood-motifs.ts` with `WebAssembly.Module` (Cloudflare Workers-safe, no dynamic Wasm codegen) + `chessops` fallback.
 
 9. **Real ~1500 Rapid Stockfish 19 Lite Accuracy** (`benchmarks/bench-1500-rapid.mjs`, Ticket `#10`)
-   - Games: `WJwVQ2bh` (`1519` vs `1464`, Italian Two Knights) and `Cdmy38Sp` (`1457` vs `1551`, Sicilian McDonnell) from live Lichess `≤1700 Rapid Arena` (`SWhhd555`).
-   - Sample: `78` move transitions (`80` unique FENs), comparing fast Pass 1 (`d12 / 250ms`) vs deeper SF19 Lite reference (`d16 / 1200ms`), `0` errors each.
-   - Fast Pass 1 latency: `59.8 ms` med / `256.5 ms` max (`793.1 ms` cold init under dual-process contention). Ref latency: `534.6 ms` med / `1204.9 ms` max.
-   - **Win% loss MAE:** **`1.70%`** (vs `0.63%` on GM games); **`70/78 (89.7%)`** within ±5% (vs `98.3%` on GM games).
-   - **Blunders (`>20%` loss):** `5` real blunders + `12` mistakes (`10–20%`). Excluding `10–20%` gray band: **`tp=5, fp=3, fn=0, tn=58` → `100%` recall, `62.5%` precision** (validates two-pass design: Pass 1 catches every real blunder, Pass 2 filters false alarms).
-   - *Caveats:* Reference is deeper local SF19 Lite (`d16/1200ms`), not Lichess server SF; `n=5` blunders is still a small sample — expand on more analyzed games and measure on a real phone.
+   - Games (`6` real games from live Lichess `≤1700 Rapid Arena` `SWhhd555`): `WJwVQ2bh` (`1519v1464`, Italian Two Knights), `Cdmy38Sp` (`1457v1551`, Sicilian McDonnell), `AOG2nS2l` (`1595v1410`, Giuoco Piano), `lgzC9W23` (`1541v1641`, Four Knights Italian), `yM3D1ukW` (`1613v1433`, Scotch Game), `tYt47kWb` (`1539v1442`, Englund Gambit).
+   - Sample: **`225` move transitions (`219` unique FENs)**, comparing fast Pass 1 (`d12 / 250ms`) vs deeper SF19 Lite reference (`d16 / 1200ms`), `0` errors each.
+   - Fast Pass 1 latency: `62.0 ms` med / `256.4 ms` max (`503.9 ms` cold init under dual-process contention). Ref latency: `538.1 ms` med / `1204.9 ms` max.
+   - **Win% loss MAE:** **`1.44%`** (vs `0.63%` on GM games); **`217/225 (96.4%)`** within ±5% (vs `98.3%` on GM games).
+   - **Blunders (`>20%` loss):** **`16` real blunders** + `22` mistakes (`10–20%`). Excluding `10–20%` gray band: **`tp=16, fp=3, fn=0, tn=184` → `100.0%` recall, `84.2%` precision** (validates two-pass design: Pass 1 catches every real blunder, Pass 2 filters the 3 false alarms).
+   - *Earlier 2-game slice (`n=78`, `5` blunders):* `1.70%` MAE, `89.7%` ±5%, `5/5` recall, `62.5%` precision.
+   - *Caveats:* Reference is deeper local SF19 Lite (`d16/1200ms`), not Lichess server SF; phone CPUs are ~2–4× slower than this Linux VM.
 
 10. **Human-Move Model Sizes & Licenses (Maia-2 vs Maia-3 vs Nova v3b)** *(metadata queried Dec 30, 2026)*
     - **`Maia-2` (`CSSLab/maia2`):** **MIT** license (code + weights, ONNX OK); distributed via Google Drive. NovaChess 600k March 2026 Rapid benchmark: `50.27%` Top-1, `88.38%` Top-5.

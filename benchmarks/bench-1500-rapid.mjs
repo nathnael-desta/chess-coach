@@ -15,8 +15,9 @@ const winW = (cp) => 50 + 50 * (2 / (1 + Math.exp(-0.00368208 * cp)) - 1);
 const moverWin = (cpWhite, color) => (color === "white" ? winW(cpWhite) : 100 - winW(cpWhite));
 
 const games = fs.readFileSync(FIXTURE, "utf8").trim().split("\n").map((l) => JSON.parse(l));
+const selectedGames = games.slice(0, 6);
 const pairs = [];
-for (const g of games.slice(0, 2)) {
+for (const g of selectedGames) {
   const parsed = parsePgn(g.pgn)[0];
   const pos = startingPosition(parsed.headers).unwrap();
   const fens = [makeFen(pos.toSetup())];
@@ -121,7 +122,7 @@ for (const p of pairs) {
 
 const med = (a) => { const s = [...a].sort((x, y) => x - y); return s[Math.floor(s.length / 2)]; };
 console.log(JSON.stringify({
-  games: games.slice(0, 2).map((g) => ({ id: g.id, w: g.players.white.rating, b: g.players.black.rating, opening: g.opening?.name })),
+  games: selectedGames.map((g) => ({ id: g.id, w: g.players.white.rating, b: g.players.black.rating, opening: g.opening?.name })),
   moveTransitions: n,
   uniqueFens: uniqueFens.length,
   fastInitMs: Number(fast.initMs.toFixed(1)),
